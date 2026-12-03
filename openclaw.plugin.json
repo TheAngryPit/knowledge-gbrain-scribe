@@ -1,0 +1,30 @@
+{
+  "id": "gbrain-scribe",
+  "name": "Learn from GBrain",
+  "description": "Teach an agent's Knowledge from the pages of its GBrain brains, once or as they change.",
+  "version": "0.1.0",
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "skills": [
+    "./skills"
+  ],
+  "uiCapabilities": [
+    "page",
+    "navigation"
+  ],
+  "controlUi": {
+    "entry": "dist/control-ui/8b167f13dcfe271ff7588242815189636b12f5b042a0b4840d17c91208d629f5/index.js",
+    "styles": [
+      "dist/control-ui/8b167f13dcfe271ff7588242815189636b12f5b042a0b4840d17c91208d629f5/index.css"
+    ]
+  },
+  "contracts": {
+    "tools": []
+  }
+}

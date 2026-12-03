@@ -1,0 +1,40 @@
+{
+  "name": "openclaw-plugin-gbrain-scribe",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "openclaw plugins build --root .",
+    "validate": "openclaw plugins validate --root .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "openclaw": ">=2026.12.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.1.0",
+    "esbuild": "0.28.2",
+    "openclaw": "2026.12.1",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "openclaw": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "controlUi": "./src/control-ui.ts",
+    "compat": {
+      "pluginApi": ">=2026.12.1"
+    },
+    "build": {
+      "openclawVersion": "2026.12.1"
+    }
+  }
+}
