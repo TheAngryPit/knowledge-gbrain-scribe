@@ -235,6 +235,18 @@ describe("loadScribe", () => {
     expect(await loadScribe(host, "main")).toMatchObject({ state: "failing" });
   });
 
+  it("follows a new automation's first run, not a failed Learn once turn sent before it", async () => {
+    const { host } = fakeHost(
+      handlers({
+        jobs: [{ ...job({ runningAtMs: 1 }), declarationKey: "knowledge:scribe:gbrain" }],
+        messages: [user(onceRun), assistant("Scribe status: failed — knowledge was off")],
+      }),
+    );
+    const view = await loadScribe(host, "main");
+    expect(view.state).toBe("starting");
+    expect(view.status).toBeUndefined();
+  });
+
   it("is not started once its automation is gone, whatever an older setup turn in the conversation said", async () => {
     const { host } = fakeHost(
       handlers({

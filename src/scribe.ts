@@ -292,14 +292,13 @@ export async function loadScribe(host: Gateway, agentId: string): Promise<Scribe
   const messages = history?.messages ?? [];
   const sentIndex = messages.findLastIndex(isUser);
   const ranOnce = sentIndex >= 0 && messageText(messages[sentIndex]).startsWith(ONCE_LEAD);
-  const counted = Boolean(job) || ranOnce;
-  const chat = counted ? lastStatus(messages, sentIndex) : undefined;
+  const chat = Boolean(job) !== ranOnce ? lastStatus(messages, sentIndex) : undefined;
   let status = chat?.status;
   const run = job && session ? await latestRunResult(host, job, session.key, agentId) : undefined;
   const chatTimes = [chat?.at, messageTime(messages[sentIndex])].filter((at) => at !== undefined);
   if (run && (!chatTimes.length || run.at > Math.max(...chatTimes))) status = run.status;
   const view: ScribeView = {
-    state: deriveState({ session, job, status, setupSent: counted && sentIndex >= 0 }),
+    state: deriveState({ session, job, status, setupSent: Boolean(job) || ranOnce }),
   };
   const sent = messages.filter(isUser).length;
   return Object.assign(view, session && { session, sent }, job && { job }, status && { status });

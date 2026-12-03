@@ -296,6 +296,29 @@ describe("Learn from GBrain page: brains", () => {
     },
   );
 
+  it("keeps a brain it showed as confirmed ticked when a later load lists it as not connected yet", async () => {
+    let connected = true;
+    const page = await mount({
+      jobs: [],
+      extra: {
+        "tools.effective": () =>
+          connected
+            ? { groups: [{ tools: brainTools.map((tool) => ({ ...tool, mcpServer: "notes" })) }] }
+            : { groups: [], notices: [{ id: "mcp-not-yet-connected", servers: ["notes"] }] },
+        "chat.send": () => ({ ok: true }),
+      },
+    });
+    page.choose("Learn once");
+    connected = false;
+    await page.click("Start");
+    expect(page.text()).toContain("The first run checks");
+    expect(page.button("Start again").disabled).toBe(false);
+    await page.click("Start again");
+    const sent = callsOf(page.calls, "chat.send");
+    expect(sent).toHaveLength(2);
+    expect(JSON.stringify(sent[1])).toContain("GBrain brains: notes.");
+  });
+
   it("names every ticked brain in the run, so a guest that sees only sanitized server names keeps the real ones", async () => {
     const jobs: unknown[] = [];
     const page = await mount({

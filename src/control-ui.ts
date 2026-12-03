@@ -98,10 +98,10 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
       ]);
       if (id !== loadId || signal.aborted) return;
       brains = nextBrains;
-      if (brains.known && brains.unconfirmed) {
+      if (brains.known) {
         for (const name of brains.names.filter((name) => !offered.has(name))) {
           offered.add(name);
-          if (!/gbrain/i.test(name)) choice.unticked.add(name);
+          if (brains.unconfirmed && !/gbrain/i.test(name)) choice.unticked.add(name);
         }
       }
       view = nextView;
