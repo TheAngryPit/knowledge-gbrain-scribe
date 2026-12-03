@@ -252,7 +252,11 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
     if (signal.aborted) return;
     const children: Node[] = [el("h1", {}, SCRIBE_TITLE), agentPicker(), brainSection(), choices(), stateSection()];
     const message = actionError || loadError;
-    if (message) children.push(el("p", { className: "gbrain-error", role: "alert" }, message));
+    if (message) {
+      const alert = el("p", { className: "gbrain-error" }, message);
+      alert.setAttribute("role", "alert");
+      children.push(alert);
+    }
     root.replaceChildren(...children);
   }
 

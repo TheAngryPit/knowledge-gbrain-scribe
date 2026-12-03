@@ -9,7 +9,8 @@
     "typecheck": "tsc -p tsconfig.json",
     "lint": "oxlint -c .oxlintrc.json src test scripts && bun scripts/no-comments.ts src test scripts",
     "test": "vitest run",
-    "pack": "bun run build && bun pm pack"
+    "pack": "bun run build && bun scripts/check-pack.ts && bun pm pack",
+    "check:pack": "bun scripts/check-pack.ts"
   },
   "files": [
     "dist",

@@ -27,7 +27,7 @@ bun run validate
 bun run pack
 ```
 
-`bun run pack` builds `dist/` and writes the tarball for ClawHub with `bun pm pack`. Check a tarball by extracting it and running `bunx openclaw plugins validate --root <extracted package>`.
+`bun run pack` builds `dist/`, runs `bun run check:pack` (every referenced file is in the tarball and its entry loads), then writes the tarball for ClawHub with `bun pm pack`.
 
 Installing is a separate step and is not part of this repo's checks: `openclaw plugins install .`
 
