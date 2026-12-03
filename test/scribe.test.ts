@@ -235,6 +235,19 @@ describe("loadScribe", () => {
     expect(await loadScribe(host, "main")).toMatchObject({ state: "failing" });
   });
 
+  it("keeps showing the automation's last run after a Learn once turn sent since", async () => {
+    const { host } = fakeHost({
+      ...handlers({
+        jobs: [{ ...job({ lastRunAtMs: 900, lastRunStatus: "ok" }), declarationKey: "knowledge:scribe:gbrain" }],
+        messages: [{ ...user(onceRun), timestamp: 2000 }],
+      }),
+      "cron.runs": () => ({ entries: [{ ts: 1000, runId: "r1", summary: "Scribe status: failed — the store is locked" }] }),
+    });
+    const view = await loadScribe(host, "main");
+    expect(view.status).toEqual({ state: "failed", summary: "the store is locked" });
+    expect(view.state).toBe("failing");
+  });
+
   it("follows a new automation's first run, not a failed Learn once turn sent before it", async () => {
     const { host } = fakeHost(
       handlers({
