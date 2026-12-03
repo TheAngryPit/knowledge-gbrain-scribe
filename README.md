@@ -18,18 +18,24 @@ The page never schedules anything itself. It opens a conversation named "Scribe 
 ## Commands
 
 ```sh
-npm install
-npm run typecheck
-npm test
-npm run build
-npm run validate
+bun install
+bun run typecheck
+bun run lint
+bun run test
+bun run build
+bun run validate
+bun run pack
 ```
+
+`bun run pack` builds `dist/` and writes the tarball for ClawHub with `bun pm pack`. Check a tarball by extracting it and running `bunx openclaw plugins validate --root <extracted package>`.
 
 Installing is a separate step and is not part of this repo's checks: `openclaw plugins install .`
 
 ## Layout
 
-- `src/index.ts`: backend entry. It registers no tools; `plugins build` requires a tool-plugin entry.
+- `src/index.ts`: backend entry, bundled to `dist/index.js`. It registers no tools; `plugins build` requires a tool-plugin entry.
+- `assets/icon.png`: the plugin icon.
+- `RULES.md`: each rule and what enforces it.
 - `src/control-ui.ts`, `src/control-ui.css`: the page.
 - `src/scribe.ts`: Gateway reads and writes, and state derivation.
 - `src/prompts.ts`: the setup prompt and shared constants.
@@ -38,6 +44,9 @@ Installing is a separate step and is not part of this repo's checks: `openclaw p
 
 ## Limits
 
-- Results of `current`-target runs live in child sessions. The page reads the conversation's last `Scribe status:` line plus the job's scheduler state, not each run's own result.
+- Results of `current`-target runs live in child sessions. The page reads the latest run's `Scribe status:` line (its summary, else its transcript through `cron.history`), the conversation's own last status line and the job's scheduler state.
+- `activation.onStartup` is written by `openclaw plugins build` (true for the tool-plugin entry); setting it false by hand makes the generated-metadata check fail.
+- The packed package ships `src/` because `plugins validate` resolves `openclaw.controlUi` to its source file.
+- Right after Start again the page shows Starting until the conversation holds the new setup turn and its status line.
 - The page does not force the first run. The scheduler's every-minute cron starts it.
 - Not verified here: rendering in a live Control UI, and a real Gateway and agent run.

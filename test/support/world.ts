@@ -5,9 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { afterEach } from "vitest";
-import { fakeKnowledge, sha, type Json } from "./fake-knowledge.js";
+import { fakeKnowledge, sha, type Batch, type BatchSource, type Input, type Json } from "./fake-knowledge.js";
 
-export { sha, type Json };
+export { sha, type Batch, type BatchSource, type Input, type Json };
 
 export const skillDir = fileURLToPath(
   new URL("../../skills/knowledge-gbrain-ingest", import.meta.url),
@@ -44,6 +44,26 @@ export type Page = {
   windows?: number;
 };
 
+export type Handout = { key: string; title: string; lines: [number, number]; of: number; text: string };
+
+export type RunResult = {
+  ok: boolean;
+  stop?: string;
+  failed?: string;
+  error?: string;
+  report?: string;
+  next?: string;
+  page?: Handout;
+  batch?: Json & { listed: number };
+  totals?: Json;
+  pending?: unknown[];
+  brains?: { name: string; state: string; why?: string }[];
+  errors?: string[];
+};
+
+type ListArgs = { updated_after?: string; updated_after_slug?: string; limit?: number };
+type GetArgs = { slug: string; body?: string; cursor?: string };
+
 export const uuidOf = (...parts: string[]) => {
   const hex = sha(parts.join("\n"));
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join("-");
@@ -77,14 +97,16 @@ export function fakeBrain(name: string, pages: Page[]) {
             ? -1
             : 1,
       );
-  const calls = { list: [] as Json[], get: [] as Json[] };
-  const list = async (args: Json) => {
+  const calls: { list: ListArgs[]; get: GetArgs[] } = { list: [], get: [] };
+  const list = async (args: ListArgs) => {
     calls.list.push(args);
     const after = rows().filter(
       (row) =>
         !args.updated_after ||
         row.updated_at_iso > args.updated_after ||
-        (row.updated_at_iso === args.updated_after && row.slug > args.updated_after_slug),
+        (row.updated_at_iso === args.updated_after &&
+          args.updated_after_slug !== undefined &&
+          row.slug > args.updated_after_slug),
     );
     const shown = after.slice(0, args.limit);
     return {
@@ -101,7 +123,7 @@ export function fakeBrain(name: string, pages: Page[]) {
       ],
     };
   };
-  const get = async (args: Json) => {
+  const get = async (args: GetArgs) => {
     calls.get.push(args);
     const page = pages.find((entry) => entry.slug === args.slug);
     if (!page || page.slug === "gone/page") {
@@ -139,8 +161,8 @@ export function fakeBrain(name: string, pages: Page[]) {
         : {}),
     });
   };
-  const handle = (tool: string, method: string, call: (args: Json) => Promise<unknown>) =>
-    Object.assign((args: Json) => call(args), {
+  const handle = <Args>(tool: string, method: string, call: (args: Args) => Promise<unknown>) =>
+    Object.assign((args: Args) => call(args), {
       callableName: `MCP.${name.replaceAll("-", "")}.${method}`,
       toolName: tool,
       source: "mcp",
@@ -169,12 +191,19 @@ export function makeWorld(base: string, brains: ReturnType<typeof fakeBrain>[], 
   const workspace = path.join(base, "workspace");
   mkdirSync(workspace);
   const knowledge = fakeKnowledge(workspace);
-  const log: { tool: string; input: Json }[] = [];
-  const call = (name: string) => async (input: Json): Promise<Json> => {
+  const log: { tool: string; input: Input }[] = [];
+  type Tools = typeof knowledge.tools;
+  type ToolName = keyof Tools;
+  type Results = { [N in ToolName]: ReturnType<Tools[N]> };
+  const callable: { [N in ToolName]: (input: Input) => Results[N] } = knowledge.tools;
+  const isToolName = (name: string): name is ToolName => name in callable;
+  const run = async <N extends ToolName>(name: N, input: Input): Promise<Results[N]> => {
     log.push({ tool: name, input: structuredClone(input) });
-    const tool = knowledge.tools[name];
-    if (!tool) throw new Error(`${name} is not a Knowledge tool`);
-    return structuredClone(tool(structuredClone(input)));
+    return structuredClone(callable[name](structuredClone(input)));
+  };
+  const call = (name: string) => async (input: Input) => {
+    if (!isToolName(name)) throw new Error(`${name} is not a Knowledge tool`);
+    return run(name, input);
   };
   const saved = new Map<string, unknown>();
   const context: Json = {
@@ -183,7 +212,7 @@ export function makeWorld(base: string, brains: ReturnType<typeof fakeBrain>[], 
     Math,
     catalog: {
       search: async (query: string) => [
-        ...brains.map((brain) => brain.handles[query as "list_pages"]).filter(Boolean),
+        ...brains.flatMap((brain) => (query === "list_pages" || query === "get_page" ? [brain.handles[query]] : [])),
         ...(ONLY_VIA_CATALOG.has(query) ? [Object.assign(call(query), { callableName: query })] : []),
         ...(query === "list_pages"
           ? [
@@ -228,26 +257,27 @@ export function makeWorld(base: string, brains: ReturnType<typeof fakeBrain>[], 
     context[name] = call(name);
   }
   vm.createContext(context);
-  const gbrainImport: (params: Json) => Promise<Json> = loadProgram(context, "gbrain-import.js", "gbrainImport");
-  const records = async (filter: Json = {}) => {
-    const found: Json[] = [];
+  const gbrainImport: (params: Json) => Promise<RunResult> = loadProgram(context, "gbrain-import.js", "gbrainImport");
+  const sha256: (text: string) => string = loadProgram(context, "gbrain-import.js", "sha256");
+  const records = async (filter: Input = {}) => {
+    const found: Results["knowledge_records"]["records"] = [];
     for (let offset: number | null = 0; offset !== null; ) {
-      const page: Json = await call("knowledge_records")({ ...filter, limit: 100, offset });
+      const page: Results["knowledge_records"] = await run("knowledge_records", { ...filter, limit: 100, offset });
       found.push(...page.records);
-      offset = page.nextOffset ?? null;
+      offset = page.nextOffset;
     }
     return found;
   };
   return {
     log,
-    tool: (name: string, input: Json) => call(name)(input),
+    tool: run,
     records,
-    run: async (params: Json): Promise<Json> => {
+    run: async (params: Json) => {
       saved.clear();
       return structuredClone(await gbrainImport({ workDir: "work", ...params }));
     },
-    resume: async (params: Json): Promise<Json> => structuredClone(await gbrainImport(params)),
-    sha256: loadProgram(context, "gbrain-import.js", "sha256") as (text: string) => string,
+    resume: async (params: Json) => structuredClone(await gbrainImport(params)),
+    sha256,
     load: (file: string, entry: string): ((params?: Json) => Promise<Json>) => loadProgram(context, file, entry),
   };
 }

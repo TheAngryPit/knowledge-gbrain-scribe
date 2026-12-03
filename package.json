@@ -4,13 +4,17 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "build": "openclaw plugins build --root .",
+    "build": "rm -rf dist && esbuild src/index.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/index.js && openclaw plugins build --root .",
     "validate": "openclaw plugins validate --root .",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "lint": "oxlint -c .oxlintrc.json src test scripts && bun scripts/no-comments.ts src test scripts",
+    "test": "vitest run",
+    "pack": "bun run build && bun pm pack"
   },
   "files": [
     "dist",
+    "src",
+    "assets",
     "skills",
     "openclaw.plugin.json",
     "README.md"
@@ -21,13 +25,16 @@
   "devDependencies": {
     "@types/node": "26.1.0",
     "esbuild": "0.28.2",
+    "linkedom": "0.18.15",
     "openclaw": "2026.12.1",
+    "oxc-parser": "0.161.0",
+    "oxlint": "1.96.0",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
   },
   "openclaw": {
     "extensions": [
-      "./src/index.ts"
+      "./dist/index.js"
     ],
     "controlUi": "./src/control-ui.ts",
     "compat": {

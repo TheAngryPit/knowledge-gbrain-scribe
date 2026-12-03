@@ -13,7 +13,6 @@ export type Mode = "once" | "ongoing";
 export type Setup = {
   mode: Mode;
   since: Since;
-  /** Absent reads every brain the agent is connected to. */
   brains?: readonly string[];
   timezone: string;
 };

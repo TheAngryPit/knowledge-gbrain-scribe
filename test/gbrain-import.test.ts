@@ -6,6 +6,10 @@ import {
   sha,
   useTempDirs,
   uuidOf,
+  type Batch,
+  type BatchSource,
+  type Handout,
+  type Input,
   type Json,
   type Page,
   type World,
@@ -18,9 +22,9 @@ const makeWorld = (brains: ReturnType<typeof fakeBrain>[], sessionStore?: boolea
 const CHECKPOINT = "Knowledge scribe checkpoint · Learn from GBrain";
 const checkpointPage = async (world: World) => {
   const { hits } = await world.tool("knowledge_lookup", { query: CHECKPOINT });
-  return (await world.tool("knowledge_record", { id: hits[0].id })).record as Json;
+  return (await world.tool("knowledge_record", { id: hits[0].id })).record;
 };
-const checkpointOf = async (world: World) => (await checkpointPage(world)).body as string;
+const checkpointOf = async (world: World) => (await checkpointPage(world)).body;
 const pendingLines = async (world: World) =>
   (await checkpointOf(world)).split("\n").filter((line) => line.startsWith("Pending "));
 const sourcePages = (world: World) => world.records({ kind: "page", type: "source" });
@@ -31,15 +35,25 @@ async function sourceOf(world: World, key: string) {
     key: `gbrain:${key}`,
     sha256: "0".repeat(64),
   });
-  const id = check.receipt?.items[0].id as string | undefined;
-  return id ? await world.tool("knowledge_record", { id, includeEvidence: true }) : undefined;
+  const id = check.receipt?.items[0].id;
+  if (!id) return undefined;
+  const found = await world.tool("knowledge_record", { id, includeEvidence: true });
+  return { record: found.record, evidence: found.evidence ?? [] };
 }
+const isBatch = (input: Input): input is Batch => input.requestId !== undefined && input.items !== undefined;
+const isSourced = (batch: Batch): batch is Batch & { source: BatchSource } => batch.source !== undefined;
 const published = (world: World, key: "page" | "c0") =>
-  world.log
-    .filter((entry) => entry.tool === "knowledge_publish_batch" && entry.input.items[0].key === key)
-    .map((entry) => entry.input);
+  world.log.flatMap(({ tool, input }) =>
+    tool === "knowledge_publish_batch" && isBatch(input) && input.items[0]?.key === key ? [input] : [],
+  );
 const tools = (world: World) => world.log.map((entry) => entry.tool);
-async function editBody(world: World, record: Json, start: number, end: number, text: string) {
+async function editBody(
+  world: World,
+  record: { id: string; revision: number; hash: string },
+  start: number,
+  end: number,
+  text: string,
+) {
   const status = await world.tool("knowledge_status", {});
   await world.tool("knowledge_edit_body", {
     requestId: randomUUID(),
@@ -112,9 +126,9 @@ const notes = (count: number): Page[] =>
 async function work(
   world: World,
   first: Json,
-  claimsFor = (page: Json): Json[] => [{ text: `It says ${page.key}.`, lines: [page.lines[0]] }],
+  claimsFor = (page: Handout): Json[] => [{ text: `It says ${page.key}.`, lines: [page.lines[0]] }],
 ) {
-  const seen: Json[] = [];
+  const seen: Handout[] = [];
   let result = await world.run(first);
   for (let call = 0; call < 60 && !result.stop; call++) {
     expect(result.ok).toBe(true);
@@ -159,7 +173,7 @@ describe("gbrain-import.js", () => {
       expect.stringMatching(/^Pending gbrain-team\/default\/people\/ann: enrich \S+ \(try 0\)$/),
     ]);
 
-    const pages = published(world, "page");
+    const pages = published(world, "page").filter(isSourced);
     expect(pages).toHaveLength(5);
     expect(world.log.filter((entry) => entry.tool === "knowledge_publish_batch")).toHaveLength(5);
     expect(await sourcePages(world)).toHaveLength(5);
@@ -169,7 +183,7 @@ describe("gbrain-import.js", () => {
     const [page, claim] = atom.items;
     expect(page.input).toMatchObject({ type: "source", fields: { provider: "gbrain", source_key: atom.source.key } });
     expect(page.input).not.toHaveProperty("dependencies");
-    expect(page.input.attachments[0]).toMatchObject({ sha256: sha(atomText) });
+    expect(page.input.attachments?.[0]).toMatchObject({ sha256: sha(atomText) });
     expect(claim).toMatchObject({
       key: "claim",
       kind: "claim",
@@ -282,11 +296,11 @@ describe("gbrain-import.js", () => {
     ]);
     const verified = world.log.findLast((entry) => entry.tool === "knowledge_verify")!.input;
     expect(verified.records).toHaveLength(3);
-    expect(verified.records[0]).toMatchObject({ source_page: pageId, expectedDependencies: [pageId] });
+    expect(verified.records?.[0]).toMatchObject({ source_page: pageId, expectedDependencies: [pageId] });
     expect(second.totals).toMatchObject({ enriched: 1, extracted: 3, nothing: 0, queued: 1 });
-    expect(second.page.key).toBe("gbrain-team/default/people/ann");
+    expect(second.page?.key).toBe("gbrain-team/default/people/ann");
     expect(await pendingLines(world)).toEqual([expect.stringMatching(/people\/ann: enrich \S+ \(try 1\)$/)]);
-    expect(first.page.key).toBe(key);
+    expect(first.page?.key).toBe(key);
 
     const last = await world.resume({ claims: [] });
     expect(last).toMatchObject({
@@ -305,17 +319,17 @@ describe("gbrain-import.js", () => {
     const world = await makeWorld([brain]);
     const first = await world.run({ share: 2, limit: 3, start: "all" });
     expect(first.batch).toMatchObject({ listed: 3, imported: 3 });
-    expect(first.page.key).toBe("gbrain/default/notes/n0");
+    expect(first.page?.key).toBe("gbrain/default/notes/n0");
 
     const again = await world.resume({ share: 0 });
     expect(again.stop).toBeUndefined();
-    expect(again.page.key).toBe("gbrain/default/notes/n0");
-    expect(again.batch.listed).toBe(0);
+    expect(again.page?.key).toBe("gbrain/default/notes/n0");
+    expect(again.batch?.listed).toBe(0);
     expect(brain.calls.get).toHaveLength(3);
 
     const second = await world.resume({ claims: [{ text: "Note 0 exists.", lines: [1] }] });
-    expect(second.page.key).toBe("gbrain/default/notes/n1");
-    expect(second.batch.listed).toBe(0);
+    expect(second.page?.key).toBe("gbrain/default/notes/n1");
+    expect(second.batch?.listed).toBe(0);
     const spent = await world.resume({ claims: [] });
     expect(spent).toMatchObject({
       stop: "share",
@@ -331,8 +345,8 @@ describe("gbrain-import.js", () => {
     expect(brain.calls.get).toHaveLength(3);
 
     const next = await world.run({ share: 2, limit: 3 });
-    expect(next.page.key).toBe("gbrain/default/notes/n2");
-    expect(next.batch.listed).toBe(0);
+    expect(next.page?.key).toBe("gbrain/default/notes/n2");
+    expect(next.batch?.listed).toBe(0);
   });
 
   it("works through every page across calls, then stops by itself", async () => {
@@ -371,7 +385,7 @@ describe("gbrain-import.js", () => {
   it("keeps a duplicate page of another brain out", async () => {
     const world = await makeWorld([fakeBrain("gbrain-team", teamPages()), fakeBrain("gbrain-user", userPages())]);
     const { result, seen } = await work(world, { share: 10, start: "all", limit: 6 });
-    expect(result.brains.map((entry: Json) => entry.name)).toEqual(["gbrain-team", "gbrain-user"]);
+    expect(result.brains?.map((entry) => entry.name)).toEqual(["gbrain-team", "gbrain-user"]);
     expect(seen.map((page) => page.key)).toEqual([
       "gbrain-team/conversations/conversations/c1",
       "gbrain-team/default/people/ann",
@@ -392,7 +406,7 @@ describe("gbrain-import.js", () => {
     const second = await world.resume({ claims: [] });
     expect(second.batch).toMatchObject({ imported: 1 });
     expect(second.page).toMatchObject({ text: "1: Ann leads launch and the rollout." });
-    const publish = published(world, "page").at(-1)!;
+    const publish = published(world, "page").filter(isSourced).at(-1)!;
     expect(publish.expectedPreviousRequestId).toBe(uuidOf("publish", publish.source.key, sha("Ann leads launch.")));
     expect((await sourceOf(world, "gbrain/default/people/ann"))!.evidence[0].sha256).toBe(
       sha("Ann leads launch and the rollout."),
@@ -418,7 +432,7 @@ describe("gbrain-import.js", () => {
     expect(result.pending).toEqual([]);
     expect(result.batch).toMatchObject({ imported: 1, pending: 0 });
     expect((await sourceOf(world, "gbrain/conversations/conversations/big"))!.evidence[0].sha256).toBe(sha(content));
-    expect(result.page.text.replace(/^\d+: /gm, "") + "\n").toBe(content);
+    expect(result.page?.text.replace(/^\d+: /gm, "") + "\n").toBe(content);
     const size = Math.ceil(Buffer.byteLength(content) / 4);
     expect(brain.calls.get.map((args) => args.cursor ?? "first")).toEqual([
       "first",

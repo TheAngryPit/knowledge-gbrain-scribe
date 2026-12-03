@@ -1,4 +1,4 @@
-import { defineControlUiPlugin, type ControlUiHost } from "openclaw/plugin-sdk/control-ui";
+import { defineControlUiPlugin } from "openclaw/plugin-sdk/control-ui";
 import { SCRIBE_TITLE, SINCE_WORDS, type Mode, type Since } from "./prompts.js";
 import {
   findBrains,
@@ -8,6 +8,7 @@ import {
   startScribe,
   turnOff,
   type Brains,
+  type ScribeHost,
   type ScribeState,
   type ScribeView,
 } from "./scribe.js";
@@ -50,16 +51,36 @@ function select(label: string) {
   return node;
 }
 
-function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSignal) {
-  const choice = { mode: "ongoing" as Mode, since: "30d" as Since, unticked: new Set<string>() };
+export type PageHost = ScribeHost & {
+  redact: (text: string) => string;
+  locale?: string;
+  connection: { canWrite: boolean; canAdmin: boolean };
+  agents: {
+    selectedId?: string | null;
+    defaultId?: string | null;
+    rows: readonly { id: string; name?: string }[];
+  };
+  onEvent: (event: "cron.inventory.changed", listener: () => void) => () => void;
+};
+
+export function mountPage(container: HTMLElement, host: PageHost, signal: AbortSignal) {
+  const choice: { mode: Mode; since: Since; unticked: Set<string> } = {
+    mode: "ongoing",
+    since: "30d",
+    unticked: new Set(),
+  };
   let agentId = host.agents.selectedId ?? host.agents.defaultId ?? "";
   let brains: Brains = { known: false };
   let view: ScribeView = { state: "not-started" };
   let busy = false;
-  let message = "";
+  let actionError = "";
+  let loadError = "";
+  let startedAfter: number | undefined;
   let loadId = 0;
   const root = el("section", { className: "gbrain-scribe" });
   container.append(root);
+
+  const errorText = (error: unknown) => host.redact(String(error instanceof Error ? error.message : error));
 
   async function load() {
     const id = ++loadId;
@@ -72,22 +93,26 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
       if (id !== loadId || signal.aborted) return;
       brains = nextBrains;
       view = nextView;
-      message = "";
+      if (startedAfter !== undefined) {
+        if ((view.sent ?? 0) > startedAfter) startedAfter = undefined;
+        else view = { ...view, state: "starting" };
+      }
+      loadError = "";
     } catch (error) {
       if (id !== loadId || signal.aborted) return;
-      message = host.redact(String(error instanceof Error ? error.message : error));
+      loadError = errorText(error);
     }
     render();
   }
 
   async function act(work: () => Promise<unknown>) {
     busy = true;
-    message = "";
+    actionError = "";
     render();
     try {
       await work();
     } catch (error) {
-      message = host.redact(String(error instanceof Error ? error.message : error));
+      actionError = errorText(error);
     }
     busy = false;
     await load();
@@ -102,8 +127,9 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     const known = brains;
     if (!known.known) return;
     const chosen = selectedBrains();
-    void act(() =>
-      startScribe(
+    const before = view.sent ?? 0;
+    void act(async () => {
+      await startScribe(
         host,
         agentId,
         {
@@ -114,8 +140,9 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
         },
         view.session,
         String(Date.now()),
-      ),
-    );
+      );
+      startedAfter = before;
+    });
   }
 
   function agentPicker() {
@@ -125,9 +152,10 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     }
     picker.onchange = () => {
       agentId = picker.value;
-      host.agents.select(agentId);
       choice.unticked.clear();
       view = { state: "not-started" };
+      startedAfter = undefined;
+      actionError = "";
       void load();
     };
     return picker;
@@ -184,7 +212,9 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   }
 
   function button(label: string, onClick: () => void, disabled = false) {
-    return el("button", { type: "button", textContent: label, disabled: disabled || busy, onclick: onClick });
+    const node = el("button", { type: "button", textContent: label, disabled: disabled || busy });
+    node.addEventListener("click", onClick);
+    return node;
   }
 
   function stateSection() {
@@ -201,12 +231,13 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
       box.append(el("p", {}, `Next run ${new Date(job.state.nextRunAtMs).toLocaleString(host.locale)}`));
     }
     const canWrite = host.connection.canWrite;
+    const canAdmin = host.connection.canAdmin;
     const actions = el("div", { className: "gbrain-actions" });
     if (job) {
       actions.append(
-        button(job.enabled ? "Pause" : "Resume", () => void act(() => setPaused(host, job, job.enabled)), !host.connection.canAdmin),
-        button("Run now", () => void act(() => runNow(host, job)), !canWrite || !job.enabled),
-        button("Turn off", () => void act(() => turnOff(host, job)), !canWrite),
+        button(job.enabled ? "Pause" : "Resume", () => void act(() => setPaused(host, job, job.enabled)), !canAdmin),
+        button("Run now", () => void act(() => runNow(host, job)), !canAdmin || !job.enabled),
+        button("Turn off", () => void act(() => turnOff(host, job)), !canAdmin),
       );
     }
     const canStart = canWrite && brains.known && selectedBrains().length > 0;
@@ -220,6 +251,7 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   function render() {
     if (signal.aborted) return;
     const children: Node[] = [el("h1", {}, SCRIBE_TITLE), agentPicker(), brainSection(), choices(), stateSection()];
+    const message = actionError || loadError;
     if (message) children.push(el("p", { className: "gbrain-error", role: "alert" }, message));
     root.replaceChildren(...children);
   }
@@ -228,13 +260,20 @@ function mountPage(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   const poll = setInterval(() => {
     if (view.state === "starting" && !busy) void load();
   }, 5000);
-  signal.addEventListener("abort", () => {
+  const cleanup = () => {
     stopEvents();
     clearInterval(poll);
-  });
+  };
+  signal.addEventListener("abort", cleanup);
   render();
   void load();
-  return { dispose: () => root.remove() };
+  return {
+    dispose: () => {
+      signal.removeEventListener("abort", cleanup);
+      cleanup();
+      root.remove();
+    },
+  };
 }
 
 export default defineControlUiPlugin({

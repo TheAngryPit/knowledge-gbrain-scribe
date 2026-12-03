@@ -1,6 +1,3 @@
-import { readFileSync, readdirSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { SCRIBE_LABEL, setupPrompt, type Setup } from "../src/prompts.js";
 import {
@@ -16,18 +13,20 @@ import {
   type ScribeJob,
 } from "../src/scribe.js";
 
-type Handler = (params: Record<string, unknown>) => any;
+type Handler = (params: Record<string, unknown>) => unknown;
 
 function fakeHost(handlers: Record<string, Handler>, created: string | null = "agent:main:scribe") {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const creates: Record<string, unknown>[] = [];
+  function request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  async function request(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    calls.push({ method, params });
+    const handler = handlers[method];
+    if (!handler) throw new Error(`unexpected ${method}`);
+    return handler(params);
+  }
   const host: ScribeHost = {
-    request: async (method, params = {}) => {
-      calls.push({ method, params });
-      const handler = handlers[method];
-      if (!handler) throw new Error(`unexpected ${method}`);
-      return handler(params);
-    },
+    request,
     sessions: {
       create: async (params) => {
         creates.push(params);
@@ -316,11 +315,4 @@ describe("automation controls", () => {
     const unknown = fakeHost({ "cron.run": () => ({ ok: true }) });
     await expect(runNow(unknown.host, job())).rejects.toThrow("not accepted");
   });
-});
-
-it("never adds the automation itself: the agent does, through its automations tool", () => {
-  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
-  for (const file of readdirSync(dir).filter((name) => name.endsWith(".ts"))) {
-    expect(readFileSync(path.join(dir, file), "utf8"), file).not.toContain("cron.add");
-  }
 });

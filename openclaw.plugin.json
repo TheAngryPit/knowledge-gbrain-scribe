@@ -3,6 +3,12 @@
   "name": "Learn from GBrain",
   "description": "Teach an agent's Knowledge from the pages of its GBrain brains, once or as they change.",
   "version": "0.1.0",
+  "categories": [
+    "memory"
+  ],
+  "requiresPlugins": [
+    "knowledge"
+  ],
   "configSchema": {
     "type": "object",
     "properties": {},
@@ -19,9 +25,9 @@
     "navigation"
   ],
   "controlUi": {
-    "entry": "dist/control-ui/8b167f13dcfe271ff7588242815189636b12f5b042a0b4840d17c91208d629f5/index.js",
+    "entry": "dist/control-ui/42f9c53b853f92c755848ffff272499546189e1451c449a941b2c9f52dd3753c/index.js",
     "styles": [
-      "dist/control-ui/8b167f13dcfe271ff7588242815189636b12f5b042a0b4840d17c91208d629f5/index.css"
+      "dist/control-ui/42f9c53b853f92c755848ffff272499546189e1451c449a941b2c9f52dd3753c/index.css"
     ]
   },
   "contracts": {

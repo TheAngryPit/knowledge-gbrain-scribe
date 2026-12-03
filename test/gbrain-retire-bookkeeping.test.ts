@@ -5,7 +5,6 @@ import { fakeBrain, makeWorld, sha, useTempDirs, type Json, type World } from ".
 const tempDirs = useTempDirs();
 const notes = ["Note 0", "Note 1", "Note 2"];
 
-/** A vault as the earlier import left it: a canonical page, source pages that depend on it, their claims and two snapshot pages. */
 async function earlierVault() {
   const world = makeWorld(tempDirs.make("gbrain-retire-"), [
     fakeBrain(
@@ -30,7 +29,7 @@ async function earlierVault() {
         data: Buffer.from(text).toString("base64"),
         final: true,
       })
-    ).evidence as Json;
+    ).evidence;
   const save = (title: string, fields?: Json) =>
     world.tool("knowledge_save_page", {
       requestId: randomUUID(),
@@ -46,7 +45,7 @@ async function earlierVault() {
     source_key: "gbrain:gbrain/default",
   });
   const lookalike = await save("GBrain · my reading notes");
-  const sources: Json[] = [];
+  const sources: { id: string }[] = [];
   for (const [i, content] of notes.entries()) {
     const evidence = await attach(content);
     const key = `gbrain:gbrain/default/notes/n${i}`;
@@ -119,8 +118,8 @@ async function earlierVault() {
 }
 
 const titles = async (world: World) =>
-  (await world.records({ kind: "page", type: "source" })).map((row) => row.title as string);
-const current = async (world: World, records: Json[]) =>
+  (await world.records({ kind: "page", type: "source" })).map((row) => row.title);
+const current = async (world: World, records: { id: string }[]) =>
   world.tool("knowledge_verify", { records: records.map(({ id }) => ({ id })) });
 
 it("counts the bookkeeping pages of an earlier GBrain import in a dry run and writes nothing", async () => {
@@ -152,7 +151,13 @@ it("retires them in bounded calls and keeps every imported page and claim curren
   expect(calls.length).toBeGreaterThan(1);
   expect(calls[0]).toMatchObject({ partial: true, next: "Call again with { apply: true }." });
   expect(calls.flatMap((result) => result.errors)).toEqual([]);
-  const sum = (key: string) => calls.reduce((total, result) => total + result.done[key], 0);
+  const done = (result: Json, key: string) => {
+    const counts = result.done;
+    if (typeof counts !== "object" || counts === null) return 0;
+    const count = Object.entries(counts).find(([name]) => name === key)?.[1];
+    return typeof count === "number" ? count : 0;
+  };
+  const sum = (key: string) => calls.reduce((total, result) => total + done(result, key), 0);
   expect([sum("snapshotsWithdrawn"), sum("pagesDetached"), sum("canonicalWithdrawn")]).toEqual([2, 3, 1]);
   expect(calls.at(-1)).toMatchObject({ remaining: 0, next: "Done." });
 
@@ -169,7 +174,7 @@ it("retires them in bounded calls and keeps every imported page and claim curren
     fields: { provider: "gbrain", source_key: "gbrain:gbrain/default/notes/n0" },
   });
   expect(page.record).not.toHaveProperty("dependencies");
-  expect(page.evidence[0].sha256).toBe(sha("Note 0"));
+  expect(page.evidence?.[0]?.sha256).toBe(sha("Note 0"));
   expect(await world.records({ kind: "claim" })).toHaveLength(3);
 
   expect(await retire({ apply: true })).toMatchObject({

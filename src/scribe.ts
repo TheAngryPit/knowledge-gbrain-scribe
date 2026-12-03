@@ -55,6 +55,7 @@ export type ScribeView = {
   session?: ScribeSession;
   job?: ScribeJob;
   status?: StatusLine;
+  sent?: number;
 };
 
 export type Brains = { known: false } | { known: true; names: string[] };
@@ -120,7 +121,7 @@ export async function findBrains(host: Gateway, agentId: string): Promise<Brains
     .filter(([, tools]) => GBRAIN_TOOLS.every((tool) => tools.has(tool)))
     .map(([server]) => server)
     .toSorted();
-  // A session lists a server's tools only after a run connected it; until then nobody knows.
+  // External constraint: a session lists a server's tools only after a run connected it.
   if (!names.length && effective.notices?.some((notice) => notice.id === "mcp-not-yet-connected")) {
     return { known: false };
   }
@@ -194,6 +195,7 @@ export function deriveState(input: {
     if (!job.enabled) return "paused";
     if (status?.state === "failed") return "failing";
     if ((job.state.consecutiveErrors ?? 0) > 0 || job.state.lastRunStatus === "error") return "failing";
+    if (!status && setupSent) return "starting";
     return status?.state === "needs-attention" ? "attention" : "on";
   }
   if (!status) {
@@ -202,6 +204,46 @@ export function deriveState(input: {
   }
   if (status.state === "done") return "done";
   return status.state === "on" ? "not-started" : "failing";
+}
+
+const isUser = (message: unknown) => isRecord(message) && message.role === "user";
+const messageTime = (message: unknown) =>
+  isRecord(message) && typeof message.timestamp === "number" ? message.timestamp : undefined;
+
+function lastStatus(messages: unknown[], after: number) {
+  for (let i = messages.length - 1; i > after; i--) {
+    const message = messages[i];
+    if (isRecord(message) && message.role === "assistant") {
+      const status = statusFromText(messageText(message));
+      if (status) return status;
+    }
+  }
+  return undefined;
+}
+
+async function latestRunResult(host: Gateway, job: ScribeJob, conversationKey: string, agentId: string) {
+  if (job.sessionTarget !== SESSION_TARGET || !job.state.lastRunAtMs) return undefined;
+  const runs = await host
+    .request<{ entries?: unknown[] }>("cron.runs", {
+      agentId,
+      scope: "job",
+      id: job.id,
+      limit: 1,
+      sortDir: "desc",
+      view: "summary",
+    })
+    .catch(() => undefined);
+  const run = runs?.entries?.[0];
+  if (!isRecord(run) || typeof run.runId !== "string" || typeof run.sessionKey !== "string") return undefined;
+  if (run.sessionKey === conversationKey) return undefined;
+  const at = typeof run.runAtMs === "number" ? run.runAtMs : typeof run.ts === "number" ? run.ts : 0;
+  const summarized = typeof run.summary === "string" ? statusFromText(run.summary) : undefined;
+  if (summarized) return { status: summarized, at };
+  const history = await host
+    .request<{ messages?: unknown[] }>("cron.history", { id: job.id, runId: run.runId, limit: 20 })
+    .catch(() => undefined);
+  const status = lastStatus(history?.messages ?? [], -1);
+  return status && { status, at };
 }
 
 export async function loadScribe(host: Gateway, agentId: string): Promise<ScribeView> {
@@ -214,19 +256,16 @@ export async function loadScribe(host: Gateway, agentId: string): Promise<Scribe
         .catch(() => undefined)
     : undefined;
   const messages = history?.messages ?? [];
-  const sentIndex = messages.findLastIndex((m) => isRecord(m) && m.role === "user");
-  let status: StatusLine | undefined;
-  for (let i = messages.length - 1; i > sentIndex; i--) {
-    const message = messages[i];
-    if (isRecord(message) && message.role === "assistant") {
-      status = statusFromText(messageText(message));
-      if (status) break;
-    }
-  }
+  const sentIndex = messages.findLastIndex(isUser);
+  let status = lastStatus(messages, sentIndex);
+  const run = job && session ? await latestRunResult(host, job, session.key, agentId) : undefined;
+  const sentAt = messageTime(messages[sentIndex]);
+  if (run && (sentAt === undefined || run.at > sentAt)) status = run.status;
   const view: ScribeView = {
     state: deriveState({ session, job, status, setupSent: sentIndex >= 0 }),
   };
-  return Object.assign(view, session && { session }, job && { job }, status && { status });
+  const sent = messages.filter(isUser).length;
+  return Object.assign(view, session && { session, sent }, job && { job }, status && { status });
 }
 
 async function conversation(host: ScribeHost, agentId: string, existing?: ScribeSession) {
