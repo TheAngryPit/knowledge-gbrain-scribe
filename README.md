@@ -7,13 +7,18 @@ It ships two things:
 - The `knowledge-gbrain-ingest` agent skill (`skills/`), loaded through the manifest.
 - A Control UI page and sidebar entry. Pick an agent, see which GBrain brains it reaches, and start Learn from GBrain once or as keep-learning. The page then shows the state (not started, starting, on, paused, failing) and offers pause/resume, run now, turn off and start again.
 
-The page never schedules anything itself. It opens a conversation named "Scribe · Learn from GBrain" and sends a setup prompt. The agent adds the automation with its own automations tool (declaration key `knowledge:scribe:gbrain`, session target `current`, idle pacing 1h).
+Start works the way the bundled Knowledge scribes do. It opens (or reuses) a conversation named "Scribe · Learn from GBrain", then:
+
+- Keep learning declares one automation from the page (`cron.add`, declaration key `knowledge:scribe:gbrain`, session target `current`, the conversation as session key) and runs it now (`cron.run`). Start again updates that automation in place and removes any other with the same key. The run prompt tells the agent to ask for its next check in 1h when no page is left.
+- Learn once sends the run prompt into the conversation with `chat.send`. No automation.
+
+Keep learning, Pause, Run now and Turn off call admin-scoped methods, so they need the `operator.admin` scope. Learn once needs write access only.
 
 ## Requirements
 
 - OpenClaw 2026.12.1 or later.
-- The bundled Knowledge plugin enabled. The skill scripts call its `knowledge_*` tools.
-- At least one MCP server whose tools include `list_pages` and `get_page`. A brain only shows up after the agent has run a session that connected it.
+- The bundled Knowledge plugin enabled. Vanilla OpenClaw ships it disabled: run `openclaw plugins enable knowledge`, then restart the Gateway. The page shows a line and keeps Start off while the plugin inventory (`plugins.list`) reports it disabled. The skill scripts call its `knowledge_*` tools.
+- At least one MCP server whose tools include `list_pages` and `get_page`. A brain only shows up after the agent has run a session that connected it. If none shows, GBrain must list `list_pages` and `get_page` to OpenClaw: serve it over HTTP (`gbrain serve --http ... --advertise full`) or, over stdio, with `--advertise full` and only one client of a PGLite brain.
 
 ## Commands
 
@@ -38,7 +43,7 @@ Installing is a separate step and is not part of this repo's checks: `openclaw p
 - `RULES.md`: each rule and what enforces it.
 - `src/control-ui.ts`, `src/control-ui.css`: the page.
 - `src/scribe.ts`: Gateway reads and writes, and state derivation.
-- `src/prompts.ts`: the setup prompt and shared constants.
+- `src/prompts.ts`: the run prompt and shared constants.
 - `skills/knowledge-gbrain-ingest/`: the skill and its scripts.
 - `test/`: vitest suites. The skill scripts run against an in-memory fake Knowledge vault.
 
@@ -47,6 +52,6 @@ Installing is a separate step and is not part of this repo's checks: `openclaw p
 - Results of `current`-target runs live in child sessions. The page reads the latest run's `Scribe status:` line (its summary, else its transcript through `cron.history`), the conversation's own last status line and the job's scheduler state.
 - `activation.onStartup` is written by `openclaw plugins build` (true for the tool-plugin entry); setting it false by hand makes the generated-metadata check fail.
 - The packed package ships `src/` because `plugins validate` resolves `openclaw.controlUi` to its source file.
-- Right after Start again the page shows Starting until the conversation holds the new setup turn and its status line.
-- The page does not force the first run. The scheduler's every-minute cron starts it.
+- Right after Start the page shows Starting until the automation has run, or, for Learn once, until the conversation holds the sent turn and its status line.
+- The Knowledge-off line reads `plugins.list` (`operator.read`). If that read fails or has no `knowledge` row, the page shows no line and does not block Start.
 - Not verified here: rendering in a live Control UI, and a real Gateway and agent run.

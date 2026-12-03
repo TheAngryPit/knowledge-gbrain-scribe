@@ -1,9 +1,11 @@
 import {
+  AUTOMATION_NAME,
   DECLARATION_KEY,
   GBRAIN_TOOLS,
+  SCHEDULE,
   SCRIBE_LABEL,
   SESSION_TARGET,
-  setupPrompt,
+  runPrompt,
   type Setup,
 } from "./prompts.js";
 
@@ -37,6 +39,7 @@ export type ScribeJob = {
   sessionKey?: string;
   sessionTarget?: string;
   schedule?: { expr?: string; tz?: string };
+  scheduledToolPolicy?: { mode?: string };
   state: {
     nextRunAtMs?: number;
     runningAtMs?: number;
@@ -195,7 +198,7 @@ export function deriveState(input: {
     if (!job.enabled) return "paused";
     if (status?.state === "failed") return "failing";
     if ((job.state.consecutiveErrors ?? 0) > 0 || job.state.lastRunStatus === "error") return "failing";
-    if (!status && setupSent) return "starting";
+    if (!status && (job.state.runningAtMs || !job.state.lastRunAtMs)) return "starting";
     return status?.state === "needs-attention" ? "attention" : "on";
   }
   if (!status) {
@@ -285,7 +288,13 @@ async function conversation(host: ScribeHost, agentId: string, existing?: Scribe
   return key;
 }
 
-/** Find or create the scribe conversation, then send the setup prompt into it. */
+const revisionOf = (job: ScribeJob) =>
+  job.configRevision ? { expectedConfigRevision: job.configRevision } : {};
+
+/**
+ * Find or create the scribe conversation, then start in it. Learn once sends the run prompt there.
+ * Keep learning declares the one automation from here, as the bundled Knowledge scribes do, and runs it now.
+ */
 export async function startScribe(
   host: ScribeHost,
   agentId: string,
@@ -294,13 +303,61 @@ export async function startScribe(
   attempt: string,
 ) {
   const sessionKey = await conversation(host, agentId, existing);
-  await host.request("chat.send", {
-    sessionKey,
-    agentId,
-    message: setupPrompt(setup),
-    idempotencyKey: `${DECLARATION_KEY}:setup:${sessionKey}:${attempt}`,
-  });
+  const message = runPrompt(setup);
+  if (setup.mode === "once") {
+    await host.request("chat.send", {
+      sessionKey,
+      agentId,
+      message,
+      idempotencyKey: `${DECLARATION_KEY}:${sessionKey}:${attempt}`,
+    });
+    return sessionKey;
+  }
+  const jobs = await findJobs(host, agentId);
+  const kept = jobs.find(
+    (job) => jobConversationKey(job) === sessionKey && job.scheduledToolPolicy?.mode !== "account",
+  );
+  for (const job of jobs.filter((job) => job !== kept)) {
+    await host.request("cron.remove", { id: job.id, ...revisionOf(job) });
+  }
+  const schedule = { kind: "cron", expr: SCHEDULE, tz: setup.timezone };
+  const payload = { kind: "agentTurn", message };
+  let id = kept?.id;
+  if (kept) {
+    await host.request("cron.update", {
+      id: kept.id,
+      patch: { name: AUTOMATION_NAME, sessionKey, sessionTarget: SESSION_TARGET, enabled: true, schedule, payload },
+      ...revisionOf(kept),
+    });
+  } else {
+    const added = await host.request("cron.add", {
+      delivery: { mode: "none" },
+      failureAlert: { after: 2 },
+      name: AUTOMATION_NAME,
+      sessionKey,
+      sessionTarget: SESSION_TARGET,
+      enabled: true,
+      schedule,
+      agentId,
+      declarationKey: DECLARATION_KEY,
+      payload: { toolsAllow: ["*"], ...payload },
+    });
+    const job = isRecord(added) ? added.job : undefined;
+    id = isRecord(job) && typeof job.id === "string" ? job.id : undefined;
+  }
+  if (!id) throw new Error("The automation could not be created.");
+  await runNow(host, { id });
   return sessionKey;
+}
+
+export type KnowledgePlugin = "on" | "off" | "unknown";
+
+/** Whether the bundled Knowledge plugin is enabled, from the plugin inventory (`plugins.list`, operator.read). */
+export async function findKnowledge(host: Gateway): Promise<KnowledgePlugin> {
+  const list = await host.request<{ plugins?: unknown[] }>("plugins.list", {}).catch(() => undefined);
+  const row = list?.plugins?.find((plugin) => isRecord(plugin) && plugin.id === "knowledge");
+  if (!isRecord(row) || typeof row.enabled !== "boolean") return "unknown";
+  return row.enabled ? "on" : "off";
 }
 
 const RUN_REFUSALS: Record<string, string> = {
@@ -311,7 +368,7 @@ const RUN_REFUSALS: Record<string, string> = {
 };
 
 /** Run the automation now; rejects unless the scheduler queued or ran it, or one is running. */
-export async function runNow(host: Gateway, job: ScribeJob) {
+export async function runNow(host: Gateway, job: Pick<ScribeJob, "id">) {
   const answer = await host.request("cron.run", { id: job.id, mode: "force" });
   if (isRecord(answer) && (answer.enqueued === true || answer.ran === true || answer.reason === "already-running")) {
     return;
@@ -324,11 +381,8 @@ export const setPaused = (host: Gateway, job: ScribeJob, paused: boolean) =>
   host.request("cron.update", {
     id: job.id,
     patch: { enabled: !paused },
-    ...(job.configRevision ? { expectedConfigRevision: job.configRevision } : {}),
+    ...revisionOf(job),
   });
 
 export const turnOff = (host: Gateway, job: ScribeJob) =>
-  host.request("cron.remove", {
-    id: job.id,
-    ...(job.configRevision ? { expectedConfigRevision: job.configRevision } : {}),
-  });
+  host.request("cron.remove", { id: job.id, ...revisionOf(job) });

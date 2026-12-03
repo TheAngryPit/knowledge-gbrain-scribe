@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { SCRIBE_LABEL, setupPrompt, type Setup } from "../src/prompts.js";
+import { SCRIBE_LABEL, runPrompt, type Setup } from "../src/prompts.js";
 import {
   deriveState,
   findBrains,
+  findKnowledge,
   loadScribe,
   runNow,
   setPaused,
@@ -219,9 +220,11 @@ describe("loadScribe", () => {
 describe("startScribe", () => {
   const setup: Setup = { mode: "ongoing", since: "30d", timezone: "Europe/Lisbon" };
 
-  it("creates the dock conversation, then sends the setup prompt to it with a stable idempotency key", async () => {
+  const once: Setup = { ...setup, mode: "once" };
+
+  it("Learn once creates the dock conversation, then sends the run prompt to it with a stable idempotency key", async () => {
     const { host, calls, creates } = fakeHost({ "chat.send": () => ({ ok: true }) });
-    const key = await startScribe(host, "main", setup, undefined, "attempt-1");
+    const key = await startScribe(host, "main", once, undefined, "attempt-1");
     expect(key).toBe("agent:main:scribe");
     expect(creates).toEqual([{ agentId: "main", displayName: "Scribe · Learn from GBrain", surface: "plugin-dock" }]);
     expect(calls).toEqual([
@@ -230,22 +233,43 @@ describe("startScribe", () => {
         params: {
           sessionKey: "agent:main:scribe",
           agentId: "main",
-          message: setupPrompt(setup),
-          idempotencyKey: "knowledge:scribe:gbrain:setup:agent:main:scribe:attempt-1",
+          message: runPrompt(once),
+          idempotencyKey: "knowledge:scribe:gbrain:agent:main:scribe:attempt-1",
         },
       },
     ]);
-    expect(calls.map((call) => call.method)).not.toContain("cron.add");
+  });
+
+  it("Keep learning declares the automation in the new conversation and runs it at once", async () => {
+    const { host, calls } = fakeHost({
+      "cron.list": () => ({ jobs: [] }),
+      "cron.add": () => ({ created: true, job: { id: "job-7" } }),
+      "cron.run": () => ({ enqueued: true }),
+    });
+    await startScribe(host, "main", setup, undefined, "1");
+    expect(calls.map((call) => call.method)).toEqual(["cron.list", "cron.add", "cron.run"]);
+    expect(calls[1]?.params).toMatchObject({
+      sessionKey: "agent:main:scribe",
+      sessionTarget: "current",
+      declarationKey: "knowledge:scribe:gbrain",
+      payload: { kind: "agentTurn", message: runPrompt(setup) },
+    });
+    expect(calls[2]?.params).toEqual({ id: "job-7", mode: "force" });
+  });
+
+  it("Keep learning fails when the add does not answer with a job", async () => {
+    const { host } = fakeHost({ "cron.list": () => ({ jobs: [] }), "cron.add": () => ({ created: false }) });
+    await expect(startScribe(host, "main", setup, undefined, "1")).rejects.toThrow(/could not be created/);
   });
 
   it("reuses the conversation it already has, and restores an archived one first", async () => {
     const reuse = fakeHost({ "chat.send": () => ({}) });
-    await startScribe(reuse.host, "main", setup, session, "2");
+    await startScribe(reuse.host, "main", once, session, "2");
     expect(reuse.creates).toEqual([]);
     expect(reuse.calls.map((call) => call.method)).toEqual(["chat.send"]);
 
     const restore = fakeHost({ "sessions.patch": () => ({}), "chat.send": () => ({}) });
-    await startScribe(restore.host, "main", setup, { ...session, archived: true, sessionId: "sid" }, "3");
+    await startScribe(restore.host, "main", once, { ...session, archived: true, sessionId: "sid" }, "3");
     expect(restore.calls[0]).toEqual({
       method: "sessions.patch",
       params: { key: "agent:main:scribe", agentId: "main", archived: false, expectedSessionId: "sid" },
@@ -259,35 +283,99 @@ describe("startScribe", () => {
   });
 });
 
-describe("setupPrompt", () => {
+describe("startScribe over existing automations", () => {
+  const setup: Setup = { mode: "ongoing", since: "30d", timezone: "Europe/Lisbon" };
+  const row = (id: string, extra: Record<string, unknown> = {}) => ({
+    ...job(),
+    id,
+    declarationKey: "knowledge:scribe:gbrain",
+    ...extra,
+  });
+
+  it("updates the one it wrote for this conversation, removes the rest, and runs it", async () => {
+    const { host, calls } = fakeHost({
+      "cron.list": () => ({
+        jobs: [
+          row("other", { sessionKey: "agent:main:elsewhere", configRevision: "rev-3" }),
+          row("mine"),
+        ],
+      }),
+      "cron.remove": () => ({}),
+      "cron.update": () => ({}),
+      "cron.run": () => ({ ran: true }),
+    });
+    await startScribe(host, "main", setup, session, "1");
+    expect(calls.map((call) => [call.method, call.params.id])).toEqual([
+      ["cron.list", undefined],
+      ["cron.remove", "other"],
+      ["cron.update", "mine"],
+      ["cron.run", "mine"],
+    ]);
+    expect(calls[1]?.params).toEqual({ id: "other", expectedConfigRevision: "rev-3" });
+    expect(calls[2]?.params).toMatchObject({ expectedConfigRevision: "rev-9", patch: { enabled: true } });
+  });
+
+  it("replaces an automation an agent turn created", async () => {
+    const { host, calls } = fakeHost({
+      "cron.list": () => ({ jobs: [row("agent-made", { scheduledToolPolicy: { mode: "account" } })] }),
+      "cron.remove": () => ({}),
+      "cron.add": () => ({ created: true, job: { id: "fresh" } }),
+      "cron.run": () => ({ enqueued: true }),
+    });
+    await startScribe(host, "main", setup, session, "1");
+    expect(calls.map((call) => call.method)).toEqual(["cron.list", "cron.remove", "cron.add", "cron.run"]);
+  });
+
+  it("accepts a run the scheduler already has going, and names why it refused otherwise", async () => {
+    const going = fakeHost({
+      "cron.list": () => ({ jobs: [row("mine")] }),
+      "cron.update": () => ({}),
+      "cron.run": () => ({ ok: true, reason: "already-running" }),
+    });
+    await startScribe(going.host, "main", setup, session, "1");
+    const refused = fakeHost({
+      "cron.list": () => ({ jobs: [row("mine")] }),
+      "cron.update": () => ({}),
+      "cron.run": () => ({ ok: true, reason: "disabled" }),
+    });
+    await expect(startScribe(refused.host, "main", setup, session, "1")).rejects.toThrow("the automation is disabled");
+  });
+});
+
+describe("findKnowledge", () => {
+  it("reads whether the Knowledge plugin is enabled, and says unknown when the inventory cannot tell", async () => {
+    const answer = (plugins: unknown[]) => fakeHost({ "plugins.list": () => ({ plugins }) }).host;
+    expect(await findKnowledge(answer([{ id: "knowledge", enabled: true }]))).toBe("on");
+    expect(await findKnowledge(answer([{ id: "knowledge", enabled: false, state: "disabled" }]))).toBe("off");
+    expect(await findKnowledge(answer([{ id: "other", enabled: false }]))).toBe("unknown");
+    expect(await findKnowledge(fakeHost({}).host)).toBe("unknown");
+  });
+});
+
+describe("runPrompt", () => {
   const ongoing: Setup = { mode: "ongoing", since: "30d", timezone: "Europe/Lisbon" };
 
-  it("has the agent add one automation with the declaration key, session target current and idle pacing", () => {
-    const prompt = setupPrompt(ongoing);
-    expect(prompt).toContain("`knowledge:scribe:gbrain`");
-    expect(prompt).toContain("session target: `current`");
-    expect(prompt).toContain('pacing: `{"max":"1h"}`');
-    expect(prompt).toContain("cron `* * * * *`, time zone Europe/Lisbon");
+  it("is the scheduled run for Keep learning: pages, idle check in 1h, a status line, no setup steps", () => {
+    const prompt = runPrompt(ongoing);
+    expect(prompt).toContain("Scheduled run of the Knowledge scribe");
     expect(prompt).toContain("changed in the last 30 days");
+    expect(prompt).toContain("next check in 1h");
     expect(prompt).toContain("Scribe status: on");
-    const fenced = /```text\n([\s\S]*)\n```$/.exec(prompt)?.[1];
-    expect(fenced).toContain("Scheduled run of the Knowledge scribe");
-    expect(fenced).toContain("Scribe status: on");
+    expect(prompt).not.toContain("Add the automation");
   });
 
   it("names the brains only when some were left out", () => {
-    expect(setupPrompt(ongoing)).not.toContain("GBrain brains:");
-    expect(setupPrompt({ ...ongoing, brains: ["gbrain-team", "gbrain-user"] })).toContain(
+    expect(runPrompt(ongoing)).not.toContain("GBrain brains:");
+    expect(runPrompt({ ...ongoing, brains: ["gbrain-team", "gbrain-user"] })).toContain(
       "GBrain brains: gbrain-team and gbrain-user.",
     );
   });
 
   it("runs once without scheduling anything", () => {
-    const prompt = setupPrompt({ mode: "once", since: "all", timezone: "Europe/Lisbon" });
+    const prompt = runPrompt({ mode: "once", since: "all", timezone: "Europe/Lisbon" });
     expect(prompt).toContain("Runs once, now, in this turn. Nothing is scheduled.");
     expect(prompt).toContain("Scribe status: done");
     expect(prompt).not.toContain("automations tool");
-    expect(prompt).not.toContain("knowledge:scribe:gbrain");
   });
 });
 

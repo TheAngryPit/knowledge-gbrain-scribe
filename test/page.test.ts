@@ -26,15 +26,27 @@ type Setup = {
   jobs?: unknown[];
   messages?: () => unknown[];
   runs?: unknown[];
+  tools?: unknown[];
+  knowledgeEnabled?: boolean;
+  sessionRow?: () => unknown;
   extra?: Handlers;
 };
 
-function handlers({ jobs = [liveJob], messages = () => [], runs = [], extra = {} }: Setup): Handlers {
+function handlers({
+  jobs = [liveJob],
+  messages = () => [],
+  runs = [],
+  tools = brainTools,
+  knowledgeEnabled = true,
+  sessionRow = () => session,
+  extra = {},
+}: Setup): Handlers {
   return {
     "sessions.list": () => ({ sessions: [{ key: "agent:main:latest" }] }),
-    "tools.effective": () => ({ groups: [{ tools: brainTools }] }),
+    "tools.effective": () => ({ groups: [{ tools }] }),
+    "plugins.list": () => ({ plugins: [{ id: "knowledge", installed: true, enabled: knowledgeEnabled }] }),
     "cron.list": () => ({ jobs }),
-    "sessions.describe": () => ({ session }),
+    "sessions.describe": (params) => ({ session: params.key === KEY ? sessionRow() : undefined }),
     "chat.history": () => ({ messages: messages() }),
     "cron.runs": () => ({ entries: runs }),
     ...extra,
@@ -49,6 +61,7 @@ async function mount(setup: Setup, connection = { canWrite: true, canAdmin: true
   await flush();
   const badge = () => container.querySelector(".gbrain-badge")?.textContent;
   const alert = () => container.querySelector(".gbrain-error")?.textContent;
+  const text = () => container.textContent ?? "";
   const button = (label: string) => {
     const found = [...container.querySelectorAll("button")].find((node) => node.textContent === label);
     if (!found) throw new Error(`no ${label} button`);
@@ -58,22 +71,174 @@ async function mount(setup: Setup, connection = { canWrite: true, canAdmin: true
     button(label).click();
     await flush();
   };
-  return { ...made, page, abort, badge, alert, button, click };
+  const choose = (label: string) => {
+    const radio = [...container.querySelectorAll("label")]
+      .find((node) => node.textContent?.includes(label))
+      ?.querySelector("input");
+    if (!radio) throw new Error(`no ${label} choice`);
+    radio.onchange?.call(radio, new Event("change"));
+  };
+  return { ...made, page, abort, badge, alert, text, button, click, choose };
 }
 
 const methods = (calls: { method: string }[]) => calls.map((call) => call.method);
+const callsOf = (calls: { method: string; params: Record<string, unknown> }[], method: string) =>
+  calls.filter((call) => call.method === method).map((call) => call.params);
 
 afterEach(() => vi.useRealTimers());
 
-describe("Learn from GBrain page", () => {
-  it("Start sends the setup into the conversation and never adds an automation itself", async () => {
-    const page = await mount({ jobs: [], extra: { "chat.send": () => ({}) } });
+describe("Learn from GBrain page: Start", () => {
+  it("Keep learning declares one automation the way vanilla Knowledge does, then runs it now", async () => {
+    const jobs: unknown[] = [];
+    const page = await mount({
+      jobs,
+      extra: {
+        "cron.add": () => {
+          jobs.push({ ...liveJob, id: "job-new", state: {} });
+          return { created: true, job: { id: "job-new" } };
+        },
+        "cron.run": () => ({ ok: true, enqueued: true }),
+      },
+    });
     await page.click("Start");
-    expect(methods(page.calls)).toContain("chat.send");
-    expect(methods(page.calls)).not.toContain("cron.add");
+    expect(callsOf(page.calls, "cron.add")).toEqual([
+      {
+        delivery: { mode: "none" },
+        failureAlert: { after: 2 },
+        name: "Knowledge scribe · Learn from GBrain",
+        sessionKey: KEY,
+        sessionTarget: "current",
+        enabled: true,
+        schedule: { kind: "cron", expr: "* * * * *", tz: expect.any(String) },
+        agentId: "main",
+        declarationKey: "knowledge:scribe:gbrain",
+        payload: {
+          toolsAllow: ["*"],
+          kind: "agentTurn",
+          message: expect.stringContaining("Scheduled run of the Knowledge scribe"),
+        },
+      },
+    ]);
+    const added = callsOf(page.calls, "cron.add")[0];
+    expect(JSON.stringify(added)).toContain("next check in 1h");
+    expect(callsOf(page.calls, "cron.run")).toEqual([{ id: "job-new", mode: "force" }]);
+    expect(methods(page.calls)).not.toContain("chat.send");
     expect(page.badge()).toBe("Starting");
   });
 
+  it("Start again keeps this conversation's automation, updates it in place and removes the others", async () => {
+    const other = { ...liveJob, id: "dup", configRevision: "rev-2", sessionKey: "agent:main:other" };
+    const page = await mount({
+      jobs: [liveJob, other],
+      messages: () => [assistant("Scribe status: on — ok")],
+      extra: { "cron.update": () => ({}), "cron.remove": () => ({}), "cron.run": () => ({ ran: true }) },
+    });
+    await page.click("Start again");
+    expect(callsOf(page.calls, "cron.remove")).toEqual([{ id: "dup", expectedConfigRevision: "rev-2" }]);
+    expect(callsOf(page.calls, "cron.update")).toEqual([
+      {
+        id: "job-1",
+        patch: {
+          name: "Knowledge scribe · Learn from GBrain",
+          sessionKey: KEY,
+          sessionTarget: "current",
+          enabled: true,
+          schedule: { kind: "cron", expr: "* * * * *", tz: expect.any(String) },
+          payload: { kind: "agentTurn", message: expect.stringContaining("Scheduled run of the Knowledge scribe") },
+        },
+        expectedConfigRevision: "rev-1",
+      },
+    ]);
+    expect(callsOf(page.calls, "cron.run")).toEqual([{ id: "job-1", mode: "force" }]);
+    expect(methods(page.calls)).not.toContain("cron.add");
+  });
+
+  it("replaces an automation an agent turn created instead of updating it", async () => {
+    const jobs: unknown[] = [{ ...liveJob, scheduledToolPolicy: { mode: "account" } }];
+    const page = await mount({
+      jobs,
+      messages: () => [assistant("Scribe status: on — ok")],
+      extra: {
+        "cron.remove": () => jobs.splice(0),
+        "cron.add": () => ({ created: true, job: { id: "job-new" } }),
+        "cron.run": () => ({ enqueued: true }),
+      },
+    });
+    await page.click("Start again");
+    expect(callsOf(page.calls, "cron.remove")).toEqual([{ id: "job-1", expectedConfigRevision: "rev-1" }]);
+    expect(callsOf(page.calls, "cron.add")).toHaveLength(1);
+    expect(methods(page.calls)).not.toContain("cron.update");
+  });
+
+  it("Learn once sends the run prompt into the conversation and adds no automation", async () => {
+    const page = await mount({ jobs: [], extra: { "chat.send": () => ({}) } });
+    page.choose("Learn once");
+    await page.click("Start");
+    expect(callsOf(page.calls, "chat.send")).toEqual([
+      {
+        sessionKey: KEY,
+        agentId: "main",
+        message: expect.stringContaining("Run the Knowledge scribe"),
+        idempotencyKey: expect.stringMatching(/^knowledge:scribe:gbrain:agent:main:scribe:\d+$/),
+      },
+    ]);
+    expect(methods(page.calls)).not.toContain("cron.add");
+    expect(methods(page.calls)).not.toContain("cron.run");
+    expect(page.badge()).toBe("Starting");
+  });
+
+  it("keeps the error of a refused add visible, and of a run the scheduler refuses", async () => {
+    const refused = await mount({
+      jobs: [],
+      extra: {
+        "cron.add": () => {
+          throw new Error("missing scope: operator.admin");
+        },
+      },
+    });
+    await refused.click("Start");
+    expect(refused.alert()).toContain("missing scope: operator.admin");
+
+    const stopped = await mount({
+      jobs: [],
+      extra: {
+        "cron.add": () => ({ created: true, job: { id: "job-new" } }),
+        "cron.run": () => ({ ok: true, ran: false, reason: "stopped" }),
+      },
+    });
+    await stopped.click("Start");
+    expect(stopped.alert()).toContain("the scheduler is stopped");
+  });
+
+  it("leaves Keep learning off for an operator without admin scope, says why, and still allows Learn once", async () => {
+    const page = await mount({ jobs: [], extra: { "chat.send": () => ({}) } }, { canWrite: true, canAdmin: false });
+    expect(page.button("Start").disabled).toBe(true);
+    expect(page.text()).toContain("operator.admin");
+    page.choose("Learn once");
+    expect(page.button("Start").disabled).toBe(false);
+    await page.click("Start");
+    expect(methods(page.calls)).toContain("chat.send");
+  });
+
+  it("says Knowledge is off and keeps Start off while the plugin is disabled", async () => {
+    const page = await mount({ jobs: [], knowledgeEnabled: false });
+    expect(page.text()).toContain("openclaw plugins enable knowledge");
+    expect(page.text()).toContain("restart the Gateway");
+    expect(page.button("Start").disabled).toBe(true);
+    page.choose("Learn once");
+    expect(page.button("Start").disabled).toBe(true);
+  });
+
+  it("names the likely fix when no GBrain brain is found", async () => {
+    const page = await mount({ jobs: [], tools: [] });
+    expect(page.text()).toContain("list_pages and get_page");
+    expect(page.text()).toContain("--advertise full");
+    expect(page.text()).toContain("PGLite");
+    expect(page.button("Start").disabled).toBe(true);
+  });
+});
+
+describe("Learn from GBrain page: state", () => {
   it("shows Failing when the latest run of a current-target job reports a failed status", async () => {
     const page = await mount({
       messages: () => [user("setup"), assistant("Scribe status: on — automation added")],
@@ -107,10 +272,9 @@ describe("Learn from GBrain page", () => {
       { messages: () => [user("setup"), assistant("Scribe status: on — ok")] },
       { canWrite: true, canAdmin: false },
     );
-    for (const label of ["Pause", "Run now", "Turn off"]) {
+    for (const label of ["Pause", "Run now", "Turn off", "Start again"]) {
       expect(page.button(label).disabled, label).toBe(true);
     }
-    expect(page.button("Start again").disabled).toBe(false);
   });
 
   it("keeps the error of a refused action visible after the reload that follows it", async () => {
@@ -123,50 +287,48 @@ describe("Learn from GBrain page", () => {
     expect(methods(page.calls).filter((method) => method === "cron.list")).toHaveLength(2);
   });
 
-  it("shows Starting after Start again over a live job, then Failing when the new status line says failed", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout"] });
-    let messages: unknown[] = [user("setup"), assistant("Scribe status: on — automation added")];
-    const page = await mount({
-      messages: () => messages,
-      extra: {
-        "chat.send": () => {
-          messages = [...messages, user("setup again")];
-          return {};
-        },
-      },
-    });
-    expect(page.badge()).toBe("On");
-    await page.click("Start again");
-    expect(page.badge()).toBe("Starting");
-    messages = [...messages, assistant("Scribe status: failed — knowledge_status said writes are disabled")];
-    await vi.advanceTimersByTimeAsync(5000);
-    await flush();
-    expect(page.badge()).toBe("Failing");
+  it("shows Starting for an automation that has not run yet, and On once it has", async () => {
+    const waiting = await mount({ jobs: [{ ...liveJob, state: {} }] });
+    expect(waiting.badge()).toBe("Starting");
+    const ran = await mount({ jobs: [liveJob] });
+    expect(ran.badge()).toBe("On");
   });
 
-  it("stays Starting while the sent setup is not yet in the history", async () => {
+  it("Learn once shows Starting until the sent turn lands in the history, then Done", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout"] });
-    const messages = [user("setup"), assistant("Scribe status: on — automation added")];
-    const page = await mount({ messages: () => messages, extra: { "chat.send": () => ({}) } });
-    await page.click("Start again");
+    const row = { ...session, status: "running" };
+    let messages: unknown[] = [user("old"), assistant("Scribe status: done — old")];
+    const page = await mount({
+      jobs: [],
+      messages: () => messages,
+      sessionRow: () => row,
+      extra: {
+        "sessions.list": () => ({ sessions: [row] }),
+        "chat.send": () => ({}),
+      },
+    });
+    page.choose("Learn once");
+    await page.click("Start");
     expect(page.badge()).toBe("Starting");
     await vi.advanceTimersByTimeAsync(5000);
     expect(page.badge()).toBe("Starting");
+    messages = [...messages, user("run"), assistant("Scribe status: done — 3 pages")];
+    await vi.advanceTimersByTimeAsync(5000);
+    await flush();
+    expect(page.badge()).toBe("Done");
   });
 
   it("dispose unsubscribes events and stops polling even when the signal never aborts", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout"] });
-    let messages: unknown[] = [user("setup"), assistant("Scribe status: on — ok")];
+    const row = { ...session, status: "running" };
     const page = await mount({
-      messages: () => messages,
-      extra: {
-        "chat.send": () => {
-          messages = [...messages, user("again")];
-          return {};
-        },
-      },
+      jobs: [],
+      messages: () => [user("old"), assistant("Scribe status: done — old")],
+      sessionRow: () => row,
+      extra: { "sessions.list": () => ({ sessions: [row] }), "chat.send": () => ({}) },
     });
-    await page.click("Start again");
+    page.choose("Learn once");
+    await page.click("Start");
     expect(page.listeners.has("cron.inventory.changed")).toBe(true);
     page.page.dispose();
     expect(page.listeners.size).toBe(0);

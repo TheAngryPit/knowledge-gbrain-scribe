@@ -2,12 +2,14 @@ import { defineControlUiPlugin } from "openclaw/plugin-sdk/control-ui";
 import { SCRIBE_TITLE, SINCE_WORDS, type Mode, type Since } from "./prompts.js";
 import {
   findBrains,
+  findKnowledge,
   loadScribe,
   runNow,
   setPaused,
   startScribe,
   turnOff,
   type Brains,
+  type KnowledgePlugin,
   type ScribeHost,
   type ScribeState,
   type ScribeView,
@@ -71,6 +73,7 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
   };
   let agentId = host.agents.selectedId ?? host.agents.defaultId ?? "";
   let brains: Brains = { known: false };
+  let knowledge: KnowledgePlugin = "unknown";
   let view: ScribeView = { state: "not-started" };
   let busy = false;
   let actionError = "";
@@ -86,13 +89,15 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
     const id = ++loadId;
     if (!agentId) return render();
     try {
-      const [nextBrains, nextView] = await Promise.all([
+      const [nextBrains, nextView, nextKnowledge] = await Promise.all([
         findBrains(host, agentId),
         loadScribe(host, agentId),
+        findKnowledge(host),
       ]);
       if (id !== loadId || signal.aborted) return;
       brains = nextBrains;
       view = nextView;
+      knowledge = nextKnowledge;
       if (startedAfter !== undefined) {
         if ((view.sent ?? 0) > startedAfter) startedAfter = undefined;
         else view = { ...view, state: "starting" };
@@ -141,7 +146,7 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
         view.session,
         String(Date.now()),
       );
-      startedAfter = before;
+      startedAfter = choice.mode === "once" ? before : undefined;
     });
   }
 
@@ -174,7 +179,13 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
       return box;
     }
     if (!brains.names.length) {
-      box.append(el("p", {}, "This agent reaches no GBrain brain. A server must list both list_pages and get_page."));
+      box.append(
+        el(
+          "p",
+          {},
+          "This agent reaches no GBrain brain. GBrain must list list_pages and get_page to OpenClaw. Serve it over HTTP (gbrain serve --http ... --advertise full) or, over stdio, with --advertise full and only one client of a PGLite brain.",
+        ),
+      );
       return box;
     }
     for (const name of brains.names) {
@@ -192,8 +203,14 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
   function choices() {
     const once = input("radio", choice.mode === "once", "mode");
     const ongoing = input("radio", choice.mode === "ongoing", "mode");
-    once.onchange = () => (choice.mode = "once");
-    ongoing.onchange = () => (choice.mode = "ongoing");
+    once.onchange = () => {
+      choice.mode = "once";
+      render();
+    };
+    ongoing.onchange = () => {
+      choice.mode = "ongoing";
+      render();
+    };
     const since = select("Pages");
     for (const [key, words] of SINCE_OPTIONS) {
       since.append(el("option", { value: key, selected: key === choice.since }, words));
@@ -240,17 +257,33 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
         button("Turn off", () => void act(() => turnOff(host, job)), !canAdmin),
       );
     }
-    const canStart = canWrite && brains.known && selectedBrains().length > 0;
+    const allowed = canWrite && (choice.mode === "once" || canAdmin);
+    const canStart = allowed && knowledge !== "off" && brains.known && selectedBrains().length > 0;
     actions.append(
       button(view.state === "not-started" || view.state === "done" ? "Start" : "Start again", start, !canStart),
     );
     box.append(actions);
+    if (!canAdmin) {
+      box.append(
+        el("p", {}, "Keep learning, Pause, Run now and Turn off need the operator.admin scope. Learn once does not."),
+      );
+    }
     return box;
   }
 
   function render() {
     if (signal.aborted) return;
-    const children: Node[] = [el("h1", {}, SCRIBE_TITLE), agentPicker(), brainSection(), choices(), stateSection()];
+    const children: Node[] = [el("h1", {}, SCRIBE_TITLE), agentPicker()];
+    if (knowledge === "off") {
+      children.push(
+        el(
+          "p",
+          { className: "gbrain-note" },
+          "Knowledge is off, so Learn from GBrain cannot start. Run `openclaw plugins enable knowledge`, then restart the Gateway.",
+        ),
+      );
+    }
+    children.push(brainSection(), choices(), stateSection());
     const message = actionError || loadError;
     if (message) {
       const alert = el("p", { className: "gbrain-error" }, message);
