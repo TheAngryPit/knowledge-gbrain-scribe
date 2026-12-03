@@ -69,3 +69,7 @@ bun run pack
 ```
 
 `bun run pack` builds `dist/`, checks that every referenced file is in the tarball and that its entry loads, then writes the tarball for ClawHub. [RULES.md](RULES.md) maps each rule to what enforces it. The skill scripts are tested against an in-memory fake Knowledge vault in `test/`.
+
+## License
+
+[MIT](LICENSE)
