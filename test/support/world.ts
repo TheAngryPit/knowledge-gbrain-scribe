@@ -76,8 +76,16 @@ const fence = (value: string, slug: string) => {
 };
 const text = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 
+const gbrainError = (code: string, message: string) => ({
+  isError: true,
+  content: [{ type: "text", text: JSON.stringify({ error: code, code, message }, null, 2) }],
+});
+
+/** Answers a fake brain gives instead of its pages: a list reply, or a get_page reply by slug. */
+export type BrainFaults = { list?: unknown; get?: Record<string, unknown> };
+
 /** A fake GBrain brain: list_pages in keyset order and get_page, whole or in windows. */
-export function fakeBrain(name: string, pages: Page[]) {
+export function fakeBrain(name: string, pages: Page[], faults: BrainFaults = {}) {
   const rows = () =>
     pages
       .map((page) => ({
@@ -100,6 +108,7 @@ export function fakeBrain(name: string, pages: Page[]) {
   const calls: { list: ListArgs[]; get: GetArgs[] } = { list: [], get: [] };
   const list = async (args: ListArgs) => {
     calls.list.push(args);
+    if (faults.list) return faults.list;
     const after = rows().filter(
       (row) =>
         !args.updated_after ||
@@ -125,10 +134,10 @@ export function fakeBrain(name: string, pages: Page[]) {
   };
   const get = async (args: GetArgs) => {
     calls.get.push(args);
+    const fault = args.slug === undefined ? undefined : faults.get?.[args.slug];
+    if (fault) return fault;
     const page = pages.find((entry) => entry.slug === args.slug);
-    if (!page || page.slug === "gone/page") {
-      return { isError: true, content: [{ type: "text", text: "page not found" }] };
-    }
+    if (!page || page.slug === "gone/page") return gbrainError("page_not_found", `Page not found: ${args.slug}`);
     const base = {
       slug: page.slug,
       source_id: page.source_id ?? "default",
@@ -186,15 +195,14 @@ const ONLY_VIA_CATALOG = new Set(["knowledge_source_check", "knowledge_publish_b
 
 export type World = Awaited<ReturnType<typeof makeWorld>>;
 
-export type Guest = "code-mode" | "codex";
+export type Guest = "code-mode" | "codex" | "codex-chat";
 
 const isMcpResult = (value: unknown): value is { isError?: boolean; content: { text: string }[] } =>
   typeof value === "object" && value !== null && "content" in value && Array.isArray(value.content);
 
 const projected = (result: unknown) => {
   if (!isMcpResult(result)) throw new Error("a brain answered without content");
-  const joined = result.content.map((block) => block.text).join("\n");
-  return result.isError ? JSON.stringify({ error: "page_not_found", code: "page_not_found", message: joined }, null, 2) : joined;
+  return result.content.map((block) => block.text).join("\n");
 };
 
 /** A guest world around the program: fake brains, a fake Knowledge vault and a session store, as Code Mode or Codex's exec shows them. */
@@ -250,10 +258,15 @@ export function makeWorld(
   }
   for (const brain of brains) {
     const space = brain.name.replaceAll("-", "_");
-    codexTools[`openclaw__${space}__list_pages`] = async (args) =>
-      projected(await brain.handles.list_pages(args));
-    codexTools[`openclaw__${space}__get_page`] = async (args) =>
-      projected(await brain.handles.get_page(args));
+    if (guest === "codex-chat") {
+      codexTools[`mcp__${space}__list_pages`] = (args) => brain.handles.list_pages(args);
+      codexTools[`mcp__${space}__get_page`] = (args) => brain.handles.get_page(args);
+    } else {
+      codexTools[`openclaw__${space}__list_pages`] = async (args) =>
+        projected(await brain.handles.list_pages(args));
+      codexTools[`openclaw__${space}__get_page`] = async (args) =>
+        projected(await brain.handles.get_page(args));
+    }
   }
   const codexContext: Json = {
     Date,
@@ -264,7 +277,6 @@ export function makeWorld(
     ...codexStore,
   };
   const codeModeContext: Json = {
-    TextEncoder,
     Date,
     Math,
     catalog: {
@@ -303,7 +315,7 @@ export function makeWorld(
   for (const name of knowledge.names.filter((entry) => !ONLY_VIA_CATALOG.has(entry))) {
     codeModeContext[name] = call(name);
   }
-  const context = guest === "codex" ? codexContext : codeModeContext;
+  const context = guest === "code-mode" ? codeModeContext : codexContext;
   vm.createContext(context);
   const gbrainImport: (params: Json) => Promise<RunResult> = loadProgram(context, "gbrain-import.js", "gbrainImport");
   const sha256: (text: string) => string = loadProgram(context, "gbrain-import.js", "sha256");

@@ -75,10 +75,10 @@ const outcome = async (world: World, run: Awaited<ReturnType<typeof importAll>>)
 });
 
 describe("gbrain-import.js in each guest", () => {
-  it("imports the same records and results in Code Mode and in Codex's exec", async () => {
+  it.each(["codex", "codex-chat"] as const)("imports the same records and results in Code Mode and in Codex's exec (%s)", async (guest) => {
     const settings = { brains: ["gbrain-team"] };
     const codeMode = await makeWorld("code-mode", [fakeBrain("gbrain-team", pages())]);
-    const codex = await makeWorld("codex", [fakeBrain("gbrain-team", pages())]);
+    const codex = await makeWorld(guest, [fakeBrain("gbrain-team", pages())]);
     const expected = await outcome(codeMode, await importAll(codeMode, settings));
     const actual = await outcome(codex, await importAll(codex, settings));
     expect(expected.stop).toBe("done");
@@ -111,4 +111,38 @@ describe("gbrain-import.js in each guest", () => {
       expect(codex.sha256(text)).toBe(createHash("sha256").update(text).digest("hex"));
     }
   });
+
+  const errorText = (body: unknown) => ({ isError: true, content: [{ type: "text", text: typeof body === "string" ? body : JSON.stringify(body) }] });
+
+  it.each(["code-mode", "codex", "codex-chat"] as const)(
+    "skips only a page GBrain says is not found, and retries any other failed read (%s)",
+    async (guest) => {
+      const world = await makeWorld(guest, [
+        fakeBrain("gbrain-team", pages(), {
+          get: {
+            "people/ann": errorText({ error: "source_not_found", code: "source_not_found", message: "Source not found" }),
+            "atoms/sqlite": errorText("tool get_page not found"),
+          },
+        }),
+      ]);
+      const result = await world.run({ start: "all", brains: ["gbrain-team"] });
+      expect(result.error).toBeUndefined();
+      expect(result.batch).toMatchObject({ skipped: 1, pending: 2 });
+    },
+  );
+
+  it.each(["code-mode", "codex", "codex-chat"] as const)(
+    "fails the listing, never finishes, when list_pages answers without a page list (%s)",
+    async (guest) => {
+      const world = await makeWorld(guest, [
+        fakeBrain("gbrain-team", pages(), {
+          list: { content: [{ type: "text", text: JSON.stringify({ code: "internal_error", fix: { next: "report" } }) }] },
+        }),
+      ]);
+      const result = await world.run({ start: "all", brains: ["gbrain-team"] });
+      expect(result.stop).toBeUndefined();
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).toContain("listing failed");
+    },
+  );
 });

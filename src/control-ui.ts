@@ -80,6 +80,7 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
   let loadError = "";
   let startedAfter: number | undefined;
   let loadId = 0;
+  const offered = new Set<string>();
   const root = el("section", { className: "gbrain-scribe" });
   container.append(root);
 
@@ -97,6 +98,12 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
       ]);
       if (id !== loadId || signal.aborted) return;
       brains = nextBrains;
+      if (brains.known && brains.unconfirmed) {
+        for (const name of brains.names.filter((name) => !offered.has(name))) {
+          offered.add(name);
+          if (!/gbrain/i.test(name)) choice.unticked.add(name);
+        }
+      }
       view = nextView;
       knowledge = nextKnowledge;
       if (startedAfter !== undefined) {
@@ -142,7 +149,7 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
           mode: choice.mode,
           since: choice.since,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          ...(chosen.length < known.names.length ? { brains: chosen } : {}),
+          brains: chosen,
         },
         view.session,
         String(Date.now()),
@@ -159,6 +166,7 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
     picker.onchange = () => {
       agentId = picker.value;
       choice.unticked.clear();
+      offered.clear();
       view = { state: "not-started" };
       startedAfter = undefined;
       actionError = "";
@@ -191,6 +199,15 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
         ),
       );
       return box;
+    }
+    if (brains.unconfirmed) {
+      box.append(
+        el(
+          "p",
+          {},
+          `Not connected yet: ${listWords(brains.names)} connect${brains.names.length === 1 ? "s" : ""} on the agent's next turn. The first run checks which ones are GBrain brains; tick those.`,
+        ),
+      );
     }
     for (const name of brains.names) {
       const tick = input("checkbox", !choice.unticked.has(name));

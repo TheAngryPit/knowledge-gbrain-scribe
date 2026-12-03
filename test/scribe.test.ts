@@ -98,7 +98,7 @@ describe("findBrains", () => {
         "sessions.list": () => session,
         "tools.effective": () => ({ groups: [], notices: [{ id, servers: ["gbrain-pit"] }] }),
       });
-      expect(await findBrains(host, "main")).toEqual({ known: false, pending: ["gbrain-pit"] });
+      expect(await findBrains(host, "main")).toEqual({ known: true, names: ["gbrain-pit"], unconfirmed: true });
     },
   );
 
@@ -223,26 +223,38 @@ describe("loadScribe", () => {
     expect(calls.find((call) => call.method === "sessions.describe")?.params).toEqual({ key: "agent:main:scribe" });
   });
 
-  it("is failing, not starting, when the setup turn ended without a status line (openclaw/openclaw#208243)", async () => {
+  const onceRun = runPrompt({ mode: "once", since: "30d", timezone: "Europe/Lisbon" });
+
+  it("is failing, not starting, when a Learn once turn ended without a status line (openclaw/openclaw#208243)", async () => {
     const { host } = fakeHost(
       handlers({
         sessions: [session],
-        messages: [user("setup"), assistant("I could not do that.")],
+        messages: [user(onceRun), assistant("I could not do that.")],
       }),
     );
     expect(await loadScribe(host, "main")).toMatchObject({ state: "failing" });
   });
 
+  it("is not started once its automation is gone, whatever an older setup turn in the conversation said", async () => {
+    const { host } = fakeHost(
+      handlers({
+        sessions: [session],
+        messages: [user("Set up the Knowledge scribe"), assistant("Scribe status: failed — planned slot binding was missing")],
+      }),
+    );
+    expect(await loadScribe(host, "main")).toMatchObject({ state: "not-started" });
+  });
+
   it("is starting while its setup turn is still running, and ignores a status line older than the last message sent", async () => {
     const running = { ...session, status: "running" };
     const starting = fakeHost({
-      ...handlers({ sessions: [running], messages: [user("setup")] }),
+      ...handlers({ sessions: [running], messages: [user(onceRun)] }),
     });
     expect(await loadScribe(starting.host, "main")).toMatchObject({ state: "starting" });
     const older = fakeHost(
       handlers({
         sessions: [running],
-        messages: [user("first"), assistant("Scribe status: done — old"), user("again")],
+        messages: [user(onceRun), assistant("Scribe status: done — old"), user(onceRun)],
       }),
     );
     const view = await loadScribe(older.host, "main");

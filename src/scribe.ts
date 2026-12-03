@@ -3,6 +3,7 @@ import {
   DECLARATION_KEY,
   GBRAIN_TOOLS,
   IDLE_CHECK,
+  ONCE_LEAD,
   SCHEDULE,
   SCRIBE_LABEL,
   SESSION_TARGET,
@@ -62,7 +63,7 @@ export type ScribeView = {
   sent?: number;
 };
 
-export type Brains = { known: false; pending?: string[] } | { known: true; names: string[] };
+export type Brains = { known: false; pending?: string[] } | { known: true; names: string[]; unconfirmed?: true };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -155,7 +156,9 @@ export async function findBrains(host: Gateway, agentId: string, scribeKey?: str
     .map(([server]) => server)
     .toSorted();
   // External constraint: MCP servers connect on an agent's first use, so a session lists their tools only after a run.
-  if (!names.length && waiting) return { known: false, pending: [...pending].toSorted() };
+  if (!names.length && waiting) {
+    return pending.size ? { known: true, names: [...pending].toSorted(), unconfirmed: true } : { known: false, pending: [] };
+  }
   return { known: true, names };
 }
 
@@ -266,7 +269,7 @@ async function latestRunResult(host: Gateway, job: ScribeJob, conversationKey: s
     .catch(() => undefined);
   const run = runs?.entries?.[0];
   if (!isRecord(run)) return undefined;
-  const at = typeof run.runAtMs === "number" ? run.runAtMs : typeof run.ts === "number" ? run.ts : 0;
+  const at = typeof run.ts === "number" ? run.ts : typeof run.runAtMs === "number" ? run.runAtMs : 0;
   const summarized = typeof run.summary === "string" ? statusFromText(run.summary) : undefined;
   if (summarized) return { status: summarized, at };
   if (typeof run.runId !== "string" || run.sessionKey === conversationKey) return undefined;
@@ -288,13 +291,15 @@ export async function loadScribe(host: Gateway, agentId: string): Promise<Scribe
     : undefined;
   const messages = history?.messages ?? [];
   const sentIndex = messages.findLastIndex(isUser);
-  const chat = lastStatus(messages, sentIndex);
+  const ranOnce = sentIndex >= 0 && messageText(messages[sentIndex]).startsWith(ONCE_LEAD);
+  const counted = Boolean(job) || ranOnce;
+  const chat = counted ? lastStatus(messages, sentIndex) : undefined;
   let status = chat?.status;
   const run = job && session ? await latestRunResult(host, job, session.key, agentId) : undefined;
   const chatTimes = [chat?.at, messageTime(messages[sentIndex])].filter((at) => at !== undefined);
   if (run && (!chatTimes.length || run.at > Math.max(...chatTimes))) status = run.status;
   const view: ScribeView = {
-    state: deriveState({ session, job, status, setupSent: sentIndex >= 0 }),
+    state: deriveState({ session, job, status, setupSent: counted && sentIndex >= 0 }),
   };
   const sent = messages.filter(isUser).length;
   return Object.assign(view, session && { session, sent }, job && { job }, status && { status });

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountPage } from "../src/control-ui.js";
-import { SCRIBE_LABEL } from "../src/prompts.js";
+import { ONCE_LEAD, SCRIBE_LABEL } from "../src/prompts.js";
 import { flush, makeHost, newContainer, type Handlers } from "./support/page-host.js";
 
 const KEY = "agent:main:scribe";
@@ -270,23 +270,47 @@ describe("Learn from GBrain page: brains", () => {
   });
 
   it.each(["mcp-not-yet-connected", "mcp-not-yet-listed", "mcp-stale-catalog"])(
-    "says %s servers connect on the agent's next turn, and names them",
+    "offers %s servers as brains the first run checks, ticks the GBrain ones, and starts with their real names",
     async (id) => {
+      const jobs: unknown[] = [];
       const page = await mount({
-        jobs: [],
+        jobs,
         extra: {
           "tools.effective": () => ({
             groups: [],
-            notices: [{ id, severity: "info", message: "MCP servers are not connected.", servers: ["gbrain-pit", "gbrain-hive"] }],
+            notices: [{ id, severity: "info", message: "MCP servers are not connected.", servers: ["gbrain-pit", "memory", "gbrain-hive"] }],
           }),
+          "cron.add": () => {
+            jobs.push({ ...liveJob, id: "job-new", state: {} });
+            return { created: true, job: { id: "job-new" } };
+          },
+          "cron.run": () => ({ enqueued: true }),
         },
       });
-      expect(page.text()).toContain("gbrain-hive and gbrain-pit connect on the agent's next turn");
-      expect(page.text()).toContain("next turn");
+      expect(page.text()).toContain("gbrain-hive, gbrain-pit and memory connect on the agent's next turn");
+      expect(page.text()).toContain("The first run checks");
       expect(page.text()).not.toContain("has not run with a GBrain server");
-      expect(page.button("Start").disabled).toBe(true);
+      expect(page.button("Start").disabled).toBe(false);
+      await page.click("Start");
+      expect(JSON.stringify(callsOf(page.calls, "cron.add"))).toContain("GBrain brains: gbrain-hive and gbrain-pit.");
     },
   );
+
+  it("names every ticked brain in the run, so a guest that sees only sanitized server names keeps the real ones", async () => {
+    const jobs: unknown[] = [];
+    const page = await mount({
+      jobs,
+      extra: {
+        "cron.add": () => {
+          jobs.push({ ...liveJob, id: "job-new", state: {} });
+          return { created: true, job: { id: "job-new" } };
+        },
+        "cron.run": () => ({ enqueued: true }),
+      },
+    });
+    await page.click("Start");
+    expect(JSON.stringify(callsOf(page.calls, "cron.add"))).toContain("GBrain brains: brain-a.");
+  });
 });
 
 describe("Learn from GBrain page: state", () => {
@@ -336,6 +360,18 @@ describe("Learn from GBrain page: state", () => {
       expect(page.badge()).toBe("Failing");
       expect(page.text()).toContain("Importer failed twice");
       expect(page.text()).not.toContain("Automation creation was rejected");
+    });
+
+    it("compares a run by when it finished, not when it started", async () => {
+      const page = await mount({
+        jobs: [boundJob],
+        messages: () => [
+          { ...user("setup"), timestamp: 1000 },
+          { ...assistant(oldReply), timestamp: 3200 },
+        ],
+        runs: [run],
+      });
+      expect(page.text()).toContain("Importer failed twice");
     });
 
     it("shows a chat reply that is newer than the last run", async () => {
@@ -392,7 +428,8 @@ describe("Learn from GBrain page: state", () => {
   it("Learn once shows Starting until the sent turn lands in the history, then Done", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout"] });
     const row = { ...session, status: "running" };
-    let messages: unknown[] = [user("old"), assistant("Scribe status: done — old")];
+    const onceRun = user(`${ONCE_LEAD}, in this conversation.`);
+    let messages: unknown[] = [onceRun, assistant("Scribe status: done — old")];
     const page = await mount({
       jobs: [],
       messages: () => messages,
@@ -407,7 +444,7 @@ describe("Learn from GBrain page: state", () => {
     expect(page.badge()).toBe("Starting");
     await vi.advanceTimersByTimeAsync(5000);
     expect(page.badge()).toBe("Starting");
-    messages = [...messages, user("run"), assistant("Scribe status: done — 3 pages")];
+    messages = [...messages, onceRun, assistant("Scribe status: done — 3 pages")];
     await vi.advanceTimersByTimeAsync(5000);
     await flush();
     expect(page.badge()).toBe("Done");

@@ -42,6 +42,8 @@ const numbered = (steps: string[]) =>
   steps.map((step, i) => `${i + 1}. ${step.replaceAll("\n", "\n   ")}`);
 const endStep = (state: "on" | "done", what: string) =>
   `End your reply with one line: \`Scribe status: ${state} — <${what}>\`.`;
+export const ONCE_LEAD = `Run the Knowledge scribe "${SCRIBE_TITLE}" once`;
+
 export const listWords = (items: readonly string[]) =>
   items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "none");
 
@@ -65,7 +67,7 @@ export function runPrompt(setup: Setup) {
   const once = setup.mode === "once";
   return [
     once
-      ? `Run the Knowledge scribe "${SCRIBE_TITLE}" once, in this conversation. ${UNATTENDED}`
+      ? `${ONCE_LEAD}, in this conversation. ${UNATTENDED}`
       : `Scheduled run of the Knowledge scribe "${SCRIBE_TITLE}". ${UNATTENDED}`,
     "",
     ...(once ? [`${PURPOSE} The ${SKILL} skill does the work.`, ""] : []),

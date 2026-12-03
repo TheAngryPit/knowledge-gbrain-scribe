@@ -4,7 +4,8 @@
 // its result. It uses only guest globals and runs unchanged in either guest, told apart by which
 // globals exist (see `guestFor`):
 //   OpenClaw Code Mode: catalog, skills, exec, write, load, store and the knowledge_* tools.
-//   Codex's own exec: ALL_TOOLS and tools (openclaw__<tool>, mcp__<server>__<tool>), load, store.
+//   Codex's own exec: ALL_TOOLS and tools (openclaw__<tool>; MCP as openclaw__<server>__<tool> in
+//   scheduled runs, mcp__<server>__<tool> in a chat), load, store.
 // Everything the program asks of a guest goes through the object `guestFor` returns.
 
 /* oxlint-disable max-lines -- A guest program cannot import modules, so its helpers share its one file. */
@@ -140,6 +141,17 @@ const mcpText = (result) =>
     .filter((block) => block.type === "text")
     .map((block) => block.text)
     .join("\n");
+
+// GBrain answers a failed call with a JSON error that carries a code.
+function errorCode(result) {
+  const first = (result.content ?? []).find((block) => block.type === "text")?.text ?? "";
+  try {
+    const value = JSON.parse(first);
+    return typeof value?.code === "string" ? value.code : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function mcpJson(result) {
   return result.structuredContent !== undefined
@@ -454,10 +466,14 @@ async function listBrain(brain, cp, startIso) {
   if (result.isError) {
     throw new Error(`listing failed: ${clip(mcpText(result), 160)}`);
   }
-  const rows = result.content
+  const lists = result.content
     .filter((block) => block.type === "text")
     .map((block) => block.text.trim())
-    .filter((text) => text.startsWith("[") && !text.startsWith("[gbrain notice"))
+    .filter((text) => text.startsWith("[") && !text.startsWith("[gbrain notice"));
+  if (!lists.length) {
+    throw new Error(`listing failed: ${clip(mcpText(result), 160)}`);
+  }
+  const rows = lists
     .flatMap((text) => JSON.parse(text))
     .filter((row) => row.slug && row.source_id && row.updated_at_iso);
   return { rows, truncated: mcpText(result).includes("listing_truncated") };
@@ -468,10 +484,9 @@ async function readPage(ctx, brain, target, file) {
   const base = { slug: target.slug, source_id: target.source_id };
   const first = await brain.get({ ...base, include_content: true, content_only: true });
   if (first.isError) {
-    const why = clip(mcpText(first), 160);
-    return /not.?found|deleted|no such page/i.test(why)
+    return errorCode(first) === "page_not_found"
       ? { skipped: true }
-      : { retry: `read failed: ${why}` };
+      : { retry: `read failed: ${clip(mcpText(first), 160)}` };
   }
   const page = mcpJson(first);
   let results = [first];
