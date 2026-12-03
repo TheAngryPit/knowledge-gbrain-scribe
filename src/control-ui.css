@@ -1,0 +1,8 @@
+.gbrain-scribe { display: grid; gap: 16px; max-width: 640px; padding: 24px; color: var(--text); }
+.gbrain-scribe select { padding: 6px 8px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.gbrain-scribe button { padding: 8px 14px; border-radius: 6px; color: var(--accent-foreground, var(--text)); background: var(--accent); border: 0; font: inherit; }
+.gbrain-scribe button:disabled { opacity: 0.5; }
+.gbrain-brains, .gbrain-choices { display: grid; gap: 8px; }
+.gbrain-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.gbrain-badge { font-weight: 600; }
+.gbrain-failing, .gbrain-attention, .gbrain-error { color: var(--danger, #c0392b); }

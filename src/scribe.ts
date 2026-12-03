@@ -1,0 +1,295 @@
+import {
+  DECLARATION_KEY,
+  GBRAIN_TOOLS,
+  SCRIBE_LABEL,
+  SESSION_TARGET,
+  setupPrompt,
+  type Setup,
+} from "./prompts.js";
+
+/** The slice of the Control UI host these reads and writes use. */
+export type Gateway = {
+  request: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
+};
+export type ScribeHost = Gateway & {
+  sessions: {
+    create: (params: {
+      agentId: string;
+      displayName: string;
+      surface: "plugin-dock";
+    }) => Promise<string | null>;
+  };
+};
+
+export type ScribeState = "not-started" | "starting" | "on" | "attention" | "paused" | "failing" | "done";
+
+export type ScribeSession = {
+  key: string;
+  sessionId?: string;
+  archived?: boolean;
+  status?: string;
+};
+
+export type ScribeJob = {
+  id: string;
+  enabled: boolean;
+  configRevision?: string;
+  sessionKey?: string;
+  sessionTarget?: string;
+  schedule?: { expr?: string; tz?: string };
+  state: {
+    nextRunAtMs?: number;
+    runningAtMs?: number;
+    lastRunAtMs?: number;
+    lastRunStatus?: "ok" | "error" | "skipped";
+    lastError?: string;
+    consecutiveErrors?: number;
+    autoDisabled?: { reason: string };
+  };
+};
+
+export type StatusLine = { state: "on" | "done" | "failed" | "needs-attention"; summary: string };
+
+export type ScribeView = {
+  state: ScribeState;
+  session?: ScribeSession;
+  job?: ScribeJob;
+  status?: StatusLine;
+};
+
+export type Brains = { known: false } | { known: true; names: string[] };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const STATUS_LINE =
+  /^scribe status\s*:\s*(on|done|failed|needs[ -]attention)\b\s*(?:[—–:-]+\s*)?(.*)$/i;
+
+/** The last `Scribe status:` line of a reply; markdown emphasis and quote marks are ignored. */
+export function statusFromText(text: string): StatusLine | undefined {
+  for (const line of text.split("\n").toReversed()) {
+    const match = STATUS_LINE.exec(
+      line
+        .replace(/[*`>]/g, "")
+        .trim()
+        .replace(/^_+|_+$/g, ""),
+    );
+    if (match) {
+      const state = match[1]?.toLowerCase().replace(" ", "-");
+      if (state === "on" || state === "done" || state === "failed" || state === "needs-attention") {
+        return { state, summary: (match[2] ?? "").trim() };
+      }
+    }
+  }
+  return undefined;
+}
+
+function messageText(message: unknown): string {
+  if (!isRecord(message)) return "";
+  const content = message.content ?? message.text;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (isRecord(part) && typeof part.text === "string" ? part.text : ""))
+      .join("\n");
+  }
+  return "";
+}
+
+/** Servers whose tools include both `list_pages` and `get_page`, from the agent's latest session. */
+export async function findBrains(host: Gateway, agentId: string): Promise<Brains> {
+  const sessions = await host
+    .request<{ sessions?: { key?: unknown }[] }>("sessions.list", { agentId, limit: 1 })
+    .catch(() => undefined);
+  const sessionKey = sessions?.sessions?.[0]?.key;
+  if (typeof sessionKey !== "string") return { known: false };
+  const effective = await host
+    .request<{
+      groups?: { tools?: { source?: string; mcpServer?: string; mcpToolName?: string }[] }[];
+      notices?: { id?: string }[];
+    }>("tools.effective", { agentId, sessionKey })
+    .catch(() => undefined);
+  if (!effective) return { known: false };
+  const byServer = new Map<string, Set<string>>();
+  for (const tool of (effective.groups ?? []).flatMap((group) => group.tools ?? [])) {
+    if (tool.source === "mcp" && tool.mcpServer && tool.mcpToolName) {
+      byServer.set(tool.mcpServer, (byServer.get(tool.mcpServer) ?? new Set()).add(tool.mcpToolName));
+    }
+  }
+  const names = [...byServer]
+    .filter(([, tools]) => GBRAIN_TOOLS.every((tool) => tools.has(tool)))
+    .map(([server]) => server)
+    .toSorted();
+  // A session lists a server's tools only after a run connected it; until then nobody knows.
+  if (!names.length && effective.notices?.some((notice) => notice.id === "mcp-not-yet-connected")) {
+    return { known: false };
+  }
+  return { known: true, names };
+}
+
+const isScribeJob = (row: unknown): row is ScribeJob =>
+  isRecord(row) &&
+  typeof row.id === "string" &&
+  row.declarationKey === DECLARATION_KEY &&
+  isRecord(row.state);
+
+async function findJobs(host: Gateway, agentId: string) {
+  const jobs: ScribeJob[] = [];
+  for (let offset: number | null = 0, page = 0; offset !== null && page < 10; page++) {
+    const result: { jobs?: unknown[]; nextOffset?: number | null; hasMore?: boolean } =
+      await host.request("cron.list", { agentId, includeDisabled: true, limit: 200, offset });
+    for (const job of result?.jobs ?? []) {
+      if (isScribeJob(job)) jobs.push(job);
+    }
+    offset = result?.hasMore && typeof result.nextOffset === "number" ? result.nextOffset : null;
+  }
+  return jobs;
+}
+
+const jobConversationKey = (job: ScribeJob) =>
+  job.sessionTarget?.startsWith("session:")
+    ? job.sessionTarget.slice("session:".length)
+    : job.sessionTarget === SESSION_TARGET
+      ? job.sessionKey
+      : undefined;
+
+const asSession = (row: unknown): row is ScribeSession =>
+  isRecord(row) && typeof row.key === "string";
+
+async function findSession(host: Gateway, agentId: string, jobs: ScribeJob[]) {
+  const keys = [...new Set(jobs.flatMap((job) => jobConversationKey(job) ?? []))];
+  if (keys.length) {
+    const rows = await Promise.all(
+      keys.map((key) =>
+        host.request<{ session?: unknown }>("sessions.describe", { key }).then((r) => r?.session),
+      ),
+    );
+    const found = rows.filter(asSession);
+    return found.find((row) => !row.archived) ?? found[0];
+  }
+  const result = await host.request<{ sessions?: unknown[] }>("sessions.list", {
+    agentId,
+    search: SCRIBE_LABEL,
+    archived: "all",
+    limit: 20,
+  });
+  const found = (result?.sessions ?? []).filter(
+    (row): row is ScribeSession => asSession(row) && "displayName" in row && row.displayName === SCRIBE_LABEL,
+  );
+  return found.find((row) => !row.archived) ?? found[0];
+}
+
+const ENDED_WITHOUT_STATUS = new Set(["done", "failed", "interrupted", "killed", "timeout"]);
+
+export function deriveState(input: {
+  session?: ScribeSession;
+  job?: ScribeJob;
+  status?: StatusLine;
+  setupSent: boolean;
+}): ScribeState {
+  const { session, job, status, setupSent } = input;
+  if (!session || session.archived) return job ? "failing" : "not-started";
+  if (job) {
+    if (job.state.autoDisabled) return "failing";
+    if (!job.enabled) return "paused";
+    if (status?.state === "failed") return "failing";
+    if ((job.state.consecutiveErrors ?? 0) > 0 || job.state.lastRunStatus === "error") return "failing";
+    return status?.state === "needs-attention" ? "attention" : "on";
+  }
+  if (!status) {
+    if (!setupSent) return "not-started";
+    return session.status && ENDED_WITHOUT_STATUS.has(session.status) ? "failing" : "starting";
+  }
+  if (status.state === "done") return "done";
+  return status.state === "on" ? "not-started" : "failing";
+}
+
+export async function loadScribe(host: Gateway, agentId: string): Promise<ScribeView> {
+  const jobs = await findJobs(host, agentId);
+  const session = await findSession(host, agentId, jobs);
+  const job = jobs.find((entry) => session && jobConversationKey(entry) === session.key) ?? jobs[0];
+  const history = session
+    ? await host
+        .request<{ messages?: unknown[] }>("chat.history", { sessionKey: session.key, agentId, limit: 100 })
+        .catch(() => undefined)
+    : undefined;
+  const messages = history?.messages ?? [];
+  const sentIndex = messages.findLastIndex((m) => isRecord(m) && m.role === "user");
+  let status: StatusLine | undefined;
+  for (let i = messages.length - 1; i > sentIndex; i--) {
+    const message = messages[i];
+    if (isRecord(message) && message.role === "assistant") {
+      status = statusFromText(messageText(message));
+      if (status) break;
+    }
+  }
+  const view: ScribeView = {
+    state: deriveState({ session, job, status, setupSent: sentIndex >= 0 }),
+  };
+  return Object.assign(view, session && { session }, job && { job }, status && { status });
+}
+
+async function conversation(host: ScribeHost, agentId: string, existing?: ScribeSession) {
+  if (existing) {
+    if (existing.archived) {
+      await host.request("sessions.patch", {
+        key: existing.key,
+        agentId,
+        archived: false,
+        ...(existing.sessionId ? { expectedSessionId: existing.sessionId } : {}),
+      });
+    }
+    return existing.key;
+  }
+  const key = await host.sessions.create({ agentId, displayName: SCRIBE_LABEL, surface: "plugin-dock" });
+  if (!key) throw new Error("The scribe conversation could not be created.");
+  return key;
+}
+
+/** Find or create the scribe conversation, then send the setup prompt into it. */
+export async function startScribe(
+  host: ScribeHost,
+  agentId: string,
+  setup: Setup,
+  existing: ScribeSession | undefined,
+  attempt: string,
+) {
+  const sessionKey = await conversation(host, agentId, existing);
+  await host.request("chat.send", {
+    sessionKey,
+    agentId,
+    message: setupPrompt(setup),
+    idempotencyKey: `${DECLARATION_KEY}:setup:${sessionKey}:${attempt}`,
+  });
+  return sessionKey;
+}
+
+const RUN_REFUSALS: Record<string, string> = {
+  stopped: "the scheduler is stopped",
+  disabled: "the automation is disabled",
+  ownerless: "the automation lost its owner; start Learn from GBrain again",
+  "invalid-spec": "its schedule is invalid; start Learn from GBrain again",
+};
+
+/** Run the automation now; rejects unless the scheduler queued or ran it, or one is running. */
+export async function runNow(host: Gateway, job: ScribeJob) {
+  const answer = await host.request("cron.run", { id: job.id, mode: "force" });
+  if (isRecord(answer) && (answer.enqueued === true || answer.ran === true || answer.reason === "already-running")) {
+    return;
+  }
+  const reason = isRecord(answer) && typeof answer.reason === "string" ? answer.reason : "";
+  throw new Error(`The run did not start: ${(RUN_REFUSALS[reason] ?? reason) || "not accepted"}.`);
+}
+
+export const setPaused = (host: Gateway, job: ScribeJob, paused: boolean) =>
+  host.request("cron.update", {
+    id: job.id,
+    patch: { enabled: !paused },
+    ...(job.configRevision ? { expectedConfigRevision: job.configRevision } : {}),
+  });
+
+export const turnOff = (host: Gateway, job: ScribeJob) =>
+  host.request("cron.remove", {
+    id: job.id,
+    ...(job.configRevision ? { expectedConfigRevision: job.configRevision } : {}),
+  });
