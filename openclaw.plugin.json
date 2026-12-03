@@ -2,7 +2,7 @@
   "id": "gbrain-scribe",
   "name": "Learn from GBrain",
   "description": "Teach an agent's Knowledge from the pages of its GBrain brains, once or as they change.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "categories": [
     "memory"
   ],

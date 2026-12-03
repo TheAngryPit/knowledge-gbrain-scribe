@@ -20,7 +20,7 @@ An OpenClaw plugin that teaches an agent's Knowledge from the pages of its GBrai
 openclaw plugins install @theangrypit/knowledge-gbrain-scribe
 ```
 
-From a local build instead: `openclaw plugins install npm-pack:./theangrypit-knowledge-gbrain-scribe-0.1.0.tgz`.
+From a local build instead: run `bun run pack`, then `openclaw plugins install npm-pack:<path to the .tgz it wrote>`.
 
 ## Quick start
 
