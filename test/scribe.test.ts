@@ -286,6 +286,7 @@ describe("startScribe", () => {
       sessionKey: "agent:main:scribe",
       sessionTarget: "current",
       declarationKey: "knowledge:scribe:gbrain",
+      pacing: { max: "1h" },
       payload: { kind: "agentTurn", message: runPrompt(setup) },
     });
     expect(calls[2]?.params).toEqual({ id: "job-7", mode: "force" });
@@ -346,7 +347,7 @@ describe("startScribe over existing automations", () => {
       ["cron.run", "mine"],
     ]);
     expect(calls[1]?.params).toEqual({ id: "other", expectedConfigRevision: "rev-3" });
-    expect(calls[2]?.params).toMatchObject({ expectedConfigRevision: "rev-9", patch: { enabled: true } });
+    expect(calls[2]?.params).toMatchObject({ expectedConfigRevision: "rev-9", patch: { enabled: true, pacing: { max: "1h" } } });
   });
 
   it("replaces an automation an agent turn created", async () => {

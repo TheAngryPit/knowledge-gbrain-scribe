@@ -110,6 +110,7 @@ describe("Learn from GBrain page: Start", () => {
         sessionTarget: "current",
         enabled: true,
         schedule: { kind: "cron", expr: "* * * * *", tz: expect.any(String) },
+        pacing: { max: "1h" },
         agentId: "main",
         declarationKey: "knowledge:scribe:gbrain",
         payload: {
@@ -144,6 +145,7 @@ describe("Learn from GBrain page: Start", () => {
           sessionTarget: "current",
           enabled: true,
           schedule: { kind: "cron", expr: "* * * * *", tz: expect.any(String) },
+          pacing: { max: "1h" },
           payload: { kind: "agentTurn", message: expect.stringContaining("Scheduled run of the Knowledge scribe") },
         },
         expectedConfigRevision: "rev-1",

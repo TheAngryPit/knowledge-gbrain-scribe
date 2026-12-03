@@ -2,6 +2,7 @@ import {
   AUTOMATION_NAME,
   DECLARATION_KEY,
   GBRAIN_TOOLS,
+  IDLE_CHECK,
   SCHEDULE,
   SCRIBE_LABEL,
   SESSION_TARGET,
@@ -350,11 +351,12 @@ export async function startScribe(
   }
   const schedule = { kind: "cron", expr: SCHEDULE, tz: setup.timezone };
   const payload = { kind: "agentTurn", message };
+  const pacing = { max: IDLE_CHECK };
   let id = kept?.id;
   if (kept) {
     await host.request("cron.update", {
       id: kept.id,
-      patch: { name: AUTOMATION_NAME, sessionKey, sessionTarget: SESSION_TARGET, enabled: true, schedule, payload },
+      patch: { name: AUTOMATION_NAME, sessionKey, sessionTarget: SESSION_TARGET, enabled: true, schedule, pacing, payload },
       ...revisionOf(kept),
     });
   } else {
@@ -366,6 +368,7 @@ export async function startScribe(
       sessionTarget: SESSION_TARGET,
       enabled: true,
       schedule,
+      pacing,
       agentId,
       declarationKey: DECLARATION_KEY,
       payload: { toolsAllow: ["*"], ...payload },
