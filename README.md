@@ -1,5 +1,7 @@
 # Learn from GBrain 🧠 — your agent reads your brain so you don't repeat yourself
 
+![Learn from GBrain](assets/readme-banner.jpg)
+
 [![version](https://img.shields.io/github/package-json/v/TheAngryPit/knowledge-gbrain-scribe?style=flat-square)](https://github.com/TheAngryPit/knowledge-gbrain-scribe/blob/main/package.json)
 [![license](https://img.shields.io/github/license/TheAngryPit/knowledge-gbrain-scribe?style=flat-square)](LICENSE)
 
