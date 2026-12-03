@@ -41,3 +41,4 @@ None.
 ## Seen once
 
 - 2026-12-03: a test fake for the Control UI host needed the full `ControlUiHost`, which the SDK publishes no test double for. The page now takes a narrow `PageHost` slice (`src/control-ui.ts`) so the fake needs no assertion. If a second fake needs the full host, it gets a check.
+- 2026-12-03, live on a7a8b2d: the page's first load, made while the Control UI was still connecting to the Gateway, showed "Not started" and "has not run with a GBrain server" with no error, although a paused automation existed. A reload showed Paused and the brain. Cause not found yet. If it recurs, the page reloads when the connection comes up.
