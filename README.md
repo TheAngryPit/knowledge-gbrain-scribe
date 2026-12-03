@@ -18,6 +18,7 @@ Keep learning, Pause, Run now and Turn off call admin-scoped methods, so they ne
 
 - OpenClaw 2026.12.1 or later.
 - The bundled Knowledge plugin enabled. Vanilla OpenClaw ships it disabled: run `openclaw plugins enable knowledge`, then restart the Gateway. The page shows a line and keeps Start off while the plugin inventory (`plugins.list`) reports it disabled. The skill scripts call its `knowledge_*` tools.
+- A JavaScript exec the import program can run in: OpenClaw's Code Mode, or Codex's own exec (the default with an OpenAI sign-in). The program tells them apart by their globals. In Codex it also needs a shell tool (`exec_command`) for its page reader.
 - At least one MCP server whose tools include `list_pages` and `get_page`. A brain only shows up after the agent has run a session that connected it. If none shows, GBrain must list `list_pages` and `get_page` to OpenClaw: serve it over HTTP (`gbrain serve --http ... --advertise full`) or, over stdio, with `--advertise full` and only one client of a PGLite brain.
 
 ## Commands

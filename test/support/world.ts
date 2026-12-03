@@ -62,7 +62,7 @@ export type RunResult = {
 };
 
 type ListArgs = { updated_after?: string; updated_after_slug?: string; limit?: number };
-type GetArgs = { slug: string; body?: string; cursor?: string };
+type GetArgs = { slug?: string; body?: string; cursor?: string };
 
 export const uuidOf = (...parts: string[]) => {
   const hex = sha(parts.join("\n"));
@@ -186,8 +186,25 @@ const ONLY_VIA_CATALOG = new Set(["knowledge_source_check", "knowledge_publish_b
 
 export type World = Awaited<ReturnType<typeof makeWorld>>;
 
-/** A Code Mode guest world around the program: fake brains, a fake Knowledge vault and a session store. */
-export function makeWorld(base: string, brains: ReturnType<typeof fakeBrain>[], sessionStore = true) {
+export type Guest = "code-mode" | "codex";
+
+const isMcpResult = (value: unknown): value is { isError?: boolean; content: { text: string }[] } =>
+  typeof value === "object" && value !== null && "content" in value && Array.isArray(value.content);
+
+const projected = (result: unknown) => {
+  if (!isMcpResult(result)) throw new Error("a brain answered without content");
+  const joined = result.content.map((block) => block.text).join("\n");
+  if (result.isError) throw new Error(joined);
+  return joined;
+};
+
+/** A guest world around the program: fake brains, a fake Knowledge vault and a session store, as Code Mode or Codex's exec shows them. */
+export function makeWorld(
+  base: string,
+  brains: ReturnType<typeof fakeBrain>[],
+  sessionStore = true,
+  guest: Guest = "code-mode",
+) {
   const workspace = path.join(base, "workspace");
   mkdirSync(workspace);
   const knowledge = fakeKnowledge(workspace);
@@ -206,7 +223,48 @@ export function makeWorld(base: string, brains: ReturnType<typeof fakeBrain>[], 
     return run(name, input);
   };
   const saved = new Map<string, unknown>();
-  const context: Json = {
+  const shell = (command: string) => {
+    const result = spawnSync("bash", ["-c", command], {
+      cwd: workspace,
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH}` },
+    });
+    return { status: result.status, aggregated: (result.stdout ?? "") + (result.stderr ?? "") };
+  };
+  const store = sessionStore
+    ? {
+        store: async (key: string, value: unknown) => void saved.set(key, structuredClone(value)),
+        load: async (key: string) => saved.get(key),
+      }
+    : {};
+  const codexTools: Record<string, (args: Json) => Promise<unknown>> = {
+    openclaw__skills_read: async ({ name }) =>
+      `Skill location: ${skillDir}/SKILL.md\nResolve relative resource paths from the directory containing this SKILL.md.\n\n---\nname: ${name}\n`,
+    exec_command: async ({ cmd }) => {
+      const { status, aggregated } = shell(String(cmd));
+      return `Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code ${status}\nOutput:\n${aggregated}`;
+    },
+  };
+  for (const name of knowledge.names) {
+    codexTools[`openclaw__${name}`] = async (input) => JSON.stringify(await call(name)(input));
+  }
+  for (const brain of brains) {
+    const space = brain.name.replaceAll("-", "_");
+    codexTools[`mcp__${space}__list_pages`] = async (args) =>
+      projected(await brain.handles.list_pages(args));
+    codexTools[`mcp__${space}__get_page`] = async (args) =>
+      projected(await brain.handles.get_page(args));
+  }
+  const codexContext: Json = {
+    TextEncoder,
+    Date,
+    Math,
+    tools: codexTools,
+    ALL_TOOLS: Object.keys(codexTools).map((name) => ({ name, description: "" })),
+    text: () => undefined,
+    ...store,
+  };
+  const codeModeContext: Json = {
     TextEncoder,
     Date,
     Math,
@@ -225,26 +283,16 @@ export function makeWorld(base: string, brains: ReturnType<typeof fakeBrain>[], 
           : []),
       ],
     },
-    ...(sessionStore
-      ? {
-          store: async (key: string, value: unknown) => void saved.set(key, structuredClone(value)),
-          load: async (key: string) => saved.get(key),
-        }
-      : {}),
+    ...store,
     skills: {
       read: async (name: string) =>
         `Skill location: ${skillDir}/SKILL.md\nResolve relative paths.\n\n---\nname: ${name}\n`,
     },
     exec: async ({ command }: { command: string }) => {
-      const result = spawnSync("bash", ["-c", command], {
-        cwd: workspace,
-        encoding: "utf8",
-        env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH}` },
-      });
-      const aggregated = (result.stdout ?? "") + (result.stderr ?? "");
+      const { status, aggregated } = shell(command);
       return aggregated.length > 1200 && !/^cat /.test(command)
-        ? { status: "completed", exitCode: result.status, aggregated: aggregated.slice(0, 1200), tokenjuice: { compacted: true } }
-        : { status: "completed", exitCode: result.status, aggregated };
+        ? { status: "completed", exitCode: status, aggregated: aggregated.slice(0, 1200), tokenjuice: { compacted: true } }
+        : { status: "completed", exitCode: status, aggregated };
     },
     write: async ({ path: file, content }: { path: string; content: string }) => {
       const target = path.resolve(workspace, file);
@@ -254,8 +302,9 @@ export function makeWorld(base: string, brains: ReturnType<typeof fakeBrain>[], 
     },
   };
   for (const name of knowledge.names.filter((entry) => !ONLY_VIA_CATALOG.has(entry))) {
-    context[name] = call(name);
+    codeModeContext[name] = call(name);
   }
+  const context = guest === "codex" ? codexContext : codeModeContext;
   vm.createContext(context);
   const gbrainImport: (params: Json) => Promise<RunResult> = loadProgram(context, "gbrain-import.js", "gbrainImport");
   const sha256: (text: string) => string = loadProgram(context, "gbrain-import.js", "sha256");

@@ -1,12 +1,13 @@
-// Code Mode guest program for the Learn from GBrain scribe. One call imports one bounded batch of
-// pages end to end, or hands the model one part of one imported page to read; the model answers
-// with the claims it read and the program writes them. The run loads it with
-//   new Function((await skills.read("knowledge-gbrain-ingest", "scripts/gbrain-import.js")) + "\nreturn gbrainImport;")()
-// inside one exec, and SKILL.md documents the call and its result. It uses only guest globals
-// (catalog, skills, exec, write, load, store and the knowledge_* tools), so any executor runs it
-// unchanged.
+// Guest program for the Learn from GBrain scribe. One call imports one bounded batch of pages end
+// to end, or hands the model one part of one imported page to read; the model answers with the
+// claims it read and the program writes them. SKILL.md documents how a run loads it, the call and
+// its result. It uses only guest globals and runs unchanged in either guest, told apart by which
+// globals exist (see `guestFor`):
+//   OpenClaw Code Mode: catalog, skills, exec, write, load, store and the knowledge_* tools.
+//   Codex's own exec: ALL_TOOLS and tools (openclaw__<tool>, mcp__<server>__<tool>), load, store.
+// Everything the program asks of a guest goes through the object `guestFor` returns.
 
-/* oxlint-disable max-lines -- A Code Mode guest program cannot import modules, so its helpers share its one file. */
+/* oxlint-disable max-lines -- A guest program cannot import modules, so its helpers share its one file. */
 const CHECKPOINT_TITLE = "Knowledge scribe checkpoint · Learn from GBrain";
 const STATE_KEY = "gbrain-import";
 const PROVIDER = "gbrain";
@@ -193,28 +194,210 @@ function nextWindowArgs(window, previous) {
   return { ...previous, cursor: window.next_cursor };
 }
 
-async function discoverBrains(named) {
-  const found = new Map();
-  for (const tool of ["list_pages", "get_page"]) {
-    for (const handle of await catalog.search(tool, { limit: 50 })) {
-      const ns = /^MCP\.([^.]+)\./.exec(handle.callableName)?.[1];
-      if (handle.source === "mcp" && handle.toolName === tool && ns) {
-        found.set(ns, { ...found.get(ns), [tool]: handle });
+const SKILL_NAME = "knowledge-gbrain-ingest";
+const PAGE_TOOLS = ["list_pages", "get_page"];
+
+// What the Code Mode guest gives: every tool through globals or the catalog, MCP tools through
+// handles that name their server.
+function codeModeGuest() {
+  const handles = new Map();
+  return {
+    kind: "code-mode",
+    call: async (name, input) => {
+      if (!handles.has(name)) {
+        const global = globalThis[name];
+        handles.set(
+          name,
+          typeof global === "function"
+            ? global
+            : (await catalog.search(name, { limit: 5 })).find(
+                (handle) => handle.callableName === name,
+              ),
+        );
       }
-    }
+      if (!handles.get(name)) {
+        throw new Error(`The ${name} tool is not available to this run`);
+      }
+      return handles.get(name)(input);
+    },
+    brains: async () => {
+      const found = new Map();
+      for (const tool of PAGE_TOOLS) {
+        for (const handle of await catalog.search(tool, { limit: 50 })) {
+          const ns = /^MCP\.([^.]+)\./.exec(handle.callableName)?.[1];
+          if (handle.source === "mcp" && handle.toolName === tool && ns) {
+            found.set(ns, { ...found.get(ns), [tool]: handle });
+          }
+        }
+      }
+      const brains = [];
+      for (const { list_pages: list, get_page: get } of found.values()) {
+        const name = list && get ? (await list.describe())?.server?.serverName : undefined;
+        if (name) {
+          brains.push({ name, list, get });
+        }
+      }
+      return brains;
+    },
+    skillHeader: () => skills.read(SKILL_NAME),
+    sh: async (command) => {
+      const result = await exec({ command });
+      if (result.status !== "completed" || result.exitCode !== 0) {
+        throw new Error(
+          `Command failed: ${clip(String(result.aggregated ?? result.message ?? ""), 400)}`,
+        );
+      }
+      if (result.tokenjuice?.compacted) {
+        throw new Error("The command's output came back compacted (tokenjuice), not whole");
+      }
+      return result.aggregated ?? "";
+    },
+    write: async (path, content) => {
+      await write({ path, content });
+    },
+  };
+}
+
+// Codex runs a model's JavaScript in its own exec. Tools are `tools[name]`: OpenClaw's own as
+// `openclaw__<tool>` and MCP tools as `mcp__<server>__<tool>`, with the server name's dashes
+// turned into underscores. Results come back as text.
+const serverSpace = (name) => name.replace(/[^A-Za-z0-9_]/g, "_");
+const SHELL_TOOLS = [
+  ["exec_command", (command) => ({ cmd: command })],
+  ["shell", (command) => ({ command })],
+  ["bash", (command) => ({ command })],
+];
+
+function textOf(result) {
+  if (typeof result === "string") {
+    return result;
   }
-  const brains = [];
-  for (const { list_pages: list, get_page: get } of found.values()) {
-    const name = list && get ? (await list.describe())?.server?.serverName : undefined;
-    if (name) {
-      brains.push({ name, list, get });
-    }
+  if (Array.isArray(result?.content)) {
+    return mcpText(result);
   }
+  return String(result?.output ?? result?.aggregated ?? result?.stdout ?? "");
+}
+
+// An MCP result in the shape Code Mode's handles give: content blocks, with the listing notice
+// GBrain appends in a block of its own.
+function mcpShaped(result) {
+  if (Array.isArray(result?.content)) {
+    return result;
+  }
+  const blocks = textOf(result)
+    .split(/\n(?=\[gbrain notice)/)
+    .map((text) => ({ type: "text", text }));
+  return { content: blocks };
+}
+
+function codexGuest() {
+  const names = new Set(ALL_TOOLS.map((tool) => tool.name));
+  const mcp = (name) => async (args) => {
+    try {
+      return mcpShaped(await tools[name](args));
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error?.message ?? error) }] };
+    }
+  };
+  const shell = SHELL_TOOLS.find(([name]) => names.has(name));
+  const sh = async (command) => {
+    if (!shell) {
+      throw new Error(
+        "This run has no shell tool: the GBrain import needs one to run its page reader",
+      );
+    }
+    return textOf(await tools[shell[0]](shell[1](command)));
+  };
+  return {
+    kind: "codex",
+    call: async (name, input) => {
+      const tool = tools[`openclaw__${name}`];
+      if (typeof tool !== "function") {
+        throw new Error(`The ${name} tool is not available to this run`);
+      }
+      const result = await tool(input);
+      if (result?.isError) {
+        throw new Error(clip(textOf(result), 400));
+      }
+      if (result?.structuredContent !== undefined) {
+        return result.structuredContent;
+      }
+      const text = textOf(result);
+      let value;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        throw new Error(clip(text, 400));
+      }
+      return value;
+    },
+    brains: async (named, remembered) => {
+      const spaces = new Map();
+      for (const name of names) {
+        const match = /^mcp__(.+)__(list_pages|get_page)$/.exec(name);
+        if (match) {
+          spaces.set(match[1], { ...spaces.get(match[1]), [match[2]]: mcp(name) });
+        }
+      }
+      const asked = named ?? [];
+      const unknown = [...spaces.keys()].some(
+        (space) => !asked.some((name) => serverSpace(name) === space),
+      );
+      const pool = [...asked, ...(unknown ? await remembered() : [])];
+      return [...spaces]
+        .filter(([, tool]) => tool.list_pages && tool.get_page)
+        .map(([space, tool]) => ({
+          name: pool.find((name) => serverSpace(name) === space) ?? space,
+          list: tool.list_pages,
+          get: tool.get_page,
+        }));
+    },
+    skillHeader: async () => textOf(await tools.openclaw__skills_read({ name: SKILL_NAME })),
+    sh,
+    write: async (path, content) => {
+      const end = `GBRAIN_${sha256(content).slice(0, 16)}`;
+      const dir = path.slice(0, path.lastIndexOf("/"));
+      await sh(
+        `mkdir -p ${shellQuote(dir)} && cat > ${shellQuote(path)} <<'${end}'\n${content}\n${end}`,
+      );
+    },
+  };
+}
+
+function guestFor() {
+  if (typeof catalog !== "undefined") {
+    return codeModeGuest();
+  }
+  if (typeof tools !== "undefined" && typeof ALL_TOOLS !== "undefined") {
+    return codexGuest();
+  }
+  throw new Error(
+    "The GBrain import runs in OpenClaw Code Mode (catalog) or Codex's exec (tools and ALL_TOOLS); this run has neither",
+  );
+}
+
+// The brains the guest reaches, by the names the `brains` setting and the checkpoint use.
+async function discoverBrains(ctx, named) {
+  const brains = await ctx.guest.brains(named, ctx.rememberedBrains);
   brains.sort((a, b) => byKey([a.name], [b.name]));
   return {
     brains: named?.length ? brains.filter((brain) => named.includes(brain.name)) : brains,
     missing: (named ?? []).filter((name) => !brains.some((brain) => brain.name === name)),
   };
+}
+
+// The brain names an earlier call wrote into the checkpoint: a guest that can only see a
+// server's sanitized name recovers the real one from them.
+async function rememberedBrains(ctx) {
+  const hit = (await ctx.call("knowledge_lookup", { query: CHECKPOINT_TITLE })).hits?.find(
+    (entry) => entry.title === CHECKPOINT_TITLE,
+  );
+  if (!hit) {
+    return [];
+  }
+  const record = await ctx.call("knowledge_record", { id: hit.id, maxChars: 48000 });
+  const cp = parseCheckpoint(record.record.body);
+  return [...cp.cursors.keys(), ...cp.sources.keys()];
 }
 
 async function listBrain(brain, cp, startIso) {
@@ -242,7 +425,7 @@ async function listBrain(brain, cp, startIso) {
 }
 
 // Reads one page whole, or in windows, and saves the results for gbrain-pages.mjs.
-async function readPage(brain, target, file) {
+async function readPage(ctx, brain, target, file) {
   const base = { slug: target.slug, source_id: target.source_id };
   const first = await brain.get({ ...base, include_content: true, content_only: true });
   if (first.isError) {
@@ -269,10 +452,10 @@ async function readPage(brain, target, file) {
       args = nextWindowArgs(window, args);
     }
   }
-  await write({
-    path: file,
-    content: JSON.stringify({ source: target.source_id, slug: target.slug, results }),
-  });
+  await ctx.guest.write(
+    file,
+    JSON.stringify({ source: target.source_id, slug: target.slug, results }),
+  );
   return { revision: String(page.revision ?? "") };
 }
 
@@ -497,7 +680,7 @@ async function importBatch(ctx, brain, targets) {
     processed = index + 1;
     const file = `${dir}/read-${index}.json`;
     try {
-      const read = await readPage(brain, target, file);
+      const read = await readPage(ctx, brain, target, file);
       if (read.skipped) {
         counts.skipped++;
       } else if (read.retry) {
@@ -755,42 +938,17 @@ async function run(given, saved) {
     skipped: 0,
     ...saved?.totals,
   };
-  const tools = new Map();
+  const guest = guestFor();
   const ctx = {
+    guest,
     started: Date.now(),
     budgetMs: settings.budgetMs ?? 45000,
     workDir: String(settings.workDir ?? ".openclaw/tmp/gbrain-import").replace(/\/+$/, ""),
     errors: [],
     imported: new Map(),
-    call: async (name, input) => {
-      if (!tools.has(name)) {
-        const global = globalThis[name];
-        tools.set(
-          name,
-          typeof global === "function"
-            ? global
-            : (await catalog.search(name, { limit: 5 })).find(
-                (handle) => handle.callableName === name,
-              ),
-        );
-      }
-      if (!tools.get(name)) {
-        throw new Error(`The ${name} tool is not available to this run`);
-      }
-      return tools.get(name)(input);
-    },
-    sh: async (command) => {
-      const result = await exec({ command });
-      if (result.status !== "completed" || result.exitCode !== 0) {
-        throw new Error(
-          `Command failed: ${clip(String(result.aggregated ?? result.message ?? ""), 400)}`,
-        );
-      }
-      if (result.tokenjuice?.compacted) {
-        throw new Error("The command's output came back compacted (tokenjuice), not whole");
-      }
-      return result.aggregated ?? "";
-    },
+    call: guest.call,
+    sh: guest.sh,
+    rememberedBrains: () => rememberedBrains(ctx),
   };
 
   const status = await ctx.call("knowledge_status", {});
@@ -802,16 +960,17 @@ async function run(given, saved) {
     expectedOntologyFingerprint: status.ontologyFingerprint,
   };
 
-  const location = /^Skill location: (.+)\/SKILL\.md$/m.exec(
-    await skills.read("knowledge-gbrain-ingest"),
-  )?.[1];
+  const location = /^Skill location: (.+)\/SKILL\.md$/m.exec(await guest.skillHeader())?.[1];
   if (!location) {
     throw new Error("The skill's location is not in its instructions");
   }
   ctx.pagesScript = `${location}/scripts/gbrain-pages.mjs`;
-  await ctx.sh(`test -f ${shellQuote(ctx.pagesScript)}`);
+  const present = await ctx.sh(`test -f ${shellQuote(ctx.pagesScript)} && echo present`);
+  if (!present.includes("present")) {
+    throw new Error(`The page reader ${ctx.pagesScript} is not on this machine`);
+  }
 
-  const { brains, missing } = await discoverBrains(settings.brains);
+  const { brains, missing } = await discoverBrains(ctx, settings.brains);
   if (!brains.length) {
     return {
       result: {

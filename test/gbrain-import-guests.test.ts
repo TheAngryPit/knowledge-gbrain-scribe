@@ -1,0 +1,107 @@
+import { describe, expect, it } from "vitest";
+import {
+  fakeBrain,
+  makeWorld as makeWorldIn,
+  useTempDirs,
+  type Guest,
+  type Handout,
+  type Page,
+  type World,
+} from "./support/world.js";
+
+const tempDirs = useTempDirs();
+const makeWorld = (guest: Guest, brains: ReturnType<typeof fakeBrain>[]) =>
+  makeWorldIn(tempDirs.make("gbrain-guests-"), brains, true, guest);
+
+const CHECKPOINT = "Knowledge scribe checkpoint · Learn from GBrain";
+const checkpointBody = async (world: World) => {
+  const { hits } = await world.tool("knowledge_lookup", { query: CHECKPOINT });
+  return (await world.tool("knowledge_record", { id: hits[0].id })).record.body;
+};
+
+const chat = "**User**: ship it\n```js\nlaunch();\n```\n**Assistant**: shipped é\n";
+const pages = (): Page[] => [
+  {
+    slug: "conversations/c1",
+    source_id: "conversations",
+    type: "conversation",
+    title: "Chat with Ann",
+    content: chat,
+    updated: "2026-11-01T10:00:00.100000Z",
+    quoted: true,
+  },
+  {
+    slug: "atoms/sqlite",
+    type: "atom",
+    title: "Use SQLite",
+    content: [
+      "---",
+      "atom_type: decision",
+      "date: 2026-03-01",
+      'source_quote: "We will store state in SQLite."',
+      "source_slug: notes/sync",
+      "---",
+      "# Use SQLite\n\nWe will store state in SQLite.\n",
+    ].join("\n"),
+    updated: "2026-11-01T10:00:01.000000Z",
+  },
+  { slug: "people/ann", type: "person", title: "Ann", content: "Ann leads launch.", updated: "2026-11-01T10:00:02.000000Z" },
+  { slug: "gone/page", type: "note", content: "x", updated: "2026-11-01T10:00:03.000000Z" },
+];
+
+async function importAll(world: World, settings: Record<string, unknown>) {
+  const seen: Handout[] = [];
+  let result = await world.run({ start: "all", ...settings });
+  for (let call = 0; call < 60 && !result.stop; call++) {
+    expect(result.error).toBeUndefined();
+    expect(result.ok).toBe(true);
+    if (result.page) seen.push(result.page);
+    result = await world.resume(
+      result.page ? { claims: [{ text: `It says ${result.page.key}.`, lines: [result.page.lines[0]] }] } : {},
+    );
+  }
+  return { result, seen };
+}
+
+const outcome = async (world: World, run: Awaited<ReturnType<typeof importAll>>) => ({
+  stop: run.result.stop,
+  report: run.result.report,
+  totals: run.result.totals,
+  brains: run.result.brains,
+  handouts: run.seen,
+  records: await world.records(),
+  checkpoint: await checkpointBody(world),
+});
+
+describe("gbrain-import.js in each guest", () => {
+  it("imports the same records and results in Code Mode and in Codex's exec", async () => {
+    const settings = { brains: ["gbrain-team"] };
+    const codeMode = await makeWorld("code-mode", [fakeBrain("gbrain-team", pages())]);
+    const codex = await makeWorld("codex", [fakeBrain("gbrain-team", pages())]);
+    const expected = await outcome(codeMode, await importAll(codeMode, settings));
+    const actual = await outcome(codex, await importAll(codex, settings));
+    expect(expected.stop).toBe("done");
+    expect(expected.records.length).toBeGreaterThan(3);
+    expect(expected.checkpoint).toContain("Cursor gbrain-team: ");
+    expect(actual).toEqual(expected);
+  });
+
+  it("names a dashed server by its real name in Codex once the checkpoint holds it", async () => {
+    const codex = await makeWorld("codex", [fakeBrain("gbrain-team", pages())]);
+    await importAll(codex, { brains: ["gbrain-team"] });
+    const again = await codex.run({ start: "all" });
+    expect(again.ok).toBe(true);
+    expect(again.brains).toEqual([{ name: "gbrain-team", state: "read" }]);
+    expect(await checkpointBody(codex)).not.toContain("gbrain_team");
+  });
+
+  it("reaches the brain through the guest's own tool names when the brains setting names it", async () => {
+    const codex = await makeWorld("codex", [fakeBrain("gbrain-team", pages()), fakeBrain("gbrain", [])]);
+    const result = await codex.run({ start: "all", brains: ["gbrain-team", "nobrain"] });
+    expect(result.ok).toBe(true);
+    expect(result.brains).toEqual([
+      { name: "gbrain-team", state: "read" },
+      { name: "nobrain", state: "skipped", why: "not connected, or it does not list list_pages and get_page" },
+    ]);
+  });
+});

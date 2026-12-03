@@ -26,29 +26,46 @@ page it hands you, and answer with what that page says that is worth keeping.
 
 ## The loop
 
-Run every call in one `exec` with `awaitResults: true`. Each call loads the
-program the same way, since every `exec` starts fresh. The first call of a run
-passes the settings:
+The program runs in either JavaScript sandbox a run can have, and finds out
+which by itself: OpenClaw's Code Mode (its `exec` tool, with `catalog` and
+`skills`) or Codex's own exec (with `tools` and `ALL_TOOLS`). Run every call in
+one `exec` (in Code Mode with `awaitResults: true`). Each call loads the program
+the same way, since every `exec` starts fresh. This snippet works in both; the
+first call of a run passes the settings:
 
 ```js
+const inCodeMode = typeof catalog !== "undefined";
+const read = inCodeMode
+  ? await skills.read("knowledge-gbrain-ingest", "scripts/gbrain-import.js")
+  : await tools.openclaw__skills_read({
+      name: "knowledge-gbrain-ingest",
+      relativePath: "scripts/gbrain-import.js",
+    });
 const gbrainImport = new Function(
-  (await skills.read("knowledge-gbrain-ingest", "scripts/gbrain-import.js")) +
-    "\nreturn gbrainImport;",
+  (typeof read === "string" ? read : read.content[0].text) + "\nreturn gbrainImport;",
 )();
-return await gbrainImport({
+const result = await gbrainImport({
   share: 15,
   start: "all",
   brains: ["gbrain-team"],
   utcOffset: "+01:00",
 });
+if (!inCodeMode) text(JSON.stringify(result));
+return result;
 ```
 
-Then repeat until a result has `stop`:
+The run's state (settings, totals, the part handed out last) lives in the
+sandbox's `store` and `load`, which both sandboxes keep between `exec` calls, so
+a later call passes only its answer. If the sandbox has no `store`, the result
+says so: stop with `Scribe status: failed — <failed>`.
+
+Then repeat until a result has `stop`, with the same snippet and only the
+`gbrainImport(...)` argument changed:
 
 - The result has `page`: read `page.text` and call again with your answer.
 
   ```js
-  return await gbrainImport({
+  const result = await gbrainImport({
     claims: [
       {
         text: "Ann chose SQLite for the sync state.",
@@ -61,6 +78,11 @@ Then repeat until a result has `stop`:
   ```
 
 - The result has no `page`: call `gbrainImport({})`.
+
+In Codex the program needs a shell tool (`exec_command`) to run its page reader.
+Pass `brains` with each server's real name when a name has a dash
+(`gbrain-team`): Codex shows the server as `gbrain_team`, and the program takes
+the real name from the setting, or from the checkpoint once a run has written it.
 
 Every result's `next` says which of the two. One answer takes one step: do not
 read anything else between the result and your answer.

@@ -10,8 +10,9 @@ Never call a GBrain tool yourself, not even a read such as `sources_list`,
 
 ## Learn from GBrain
 
-The program runs in Code Mode. With no `exec` tool that runs JavaScript, stop with
-`Scribe status: failed — the GBrain import needs Code Mode (the exec tool)`.
+The program runs in OpenClaw's Code Mode or in Codex's own exec, whichever this
+run has. With no `exec` tool that runs JavaScript in either, stop with
+`Scribe status: failed — the GBrain import needs a JavaScript exec (Code Mode or Codex's)`.
 
 The same loop serves keep learning and a once run. The program starts from the
 checkpoint page, `Knowledge scribe checkpoint · Learn from GBrain`, never from
