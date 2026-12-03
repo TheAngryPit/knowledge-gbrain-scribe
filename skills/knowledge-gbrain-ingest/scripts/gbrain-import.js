@@ -259,8 +259,9 @@ function codeModeGuest() {
 }
 
 // Codex runs a model's JavaScript in its own exec. Tools are `tools[name]`: OpenClaw's own as
-// `openclaw__<tool>` and MCP tools as `mcp__<server>__<tool>`, with the server name's dashes
-// turned into underscores. Results come back as text.
+// `openclaw__<tool>`, and MCP tools as `openclaw__<server>__<tool>` in scheduled runs or
+// `mcp__<server>__<tool>` in a chat, with the server name's dashes turned into underscores.
+// Results come back as text, and a failed MCP call answers with an error object, not a throw.
 const serverSpace = (name) => name.replace(/[^A-Za-z0-9_]/g, "_");
 const SHELL_TOOLS = [
   ["exec_command", (command) => ({ cmd: command })],
@@ -287,7 +288,19 @@ function mcpShaped(result) {
   const blocks = textOf(result)
     .split(/\n(?=\[gbrain notice)/)
     .map((text) => ({ type: "text", text }));
-  return { content: blocks };
+  return { ...(failedCall(blocks[0].text) ? { isError: true } : {}), content: blocks };
+}
+
+function failedCall(text) {
+  if (!text.trimStart().startsWith("{")) {
+    return false;
+  }
+  try {
+    const value = JSON.parse(text);
+    return typeof value.error === "string" && typeof value.code === "string";
+  } catch {
+    return false;
+  }
 }
 
 function codexGuest() {
@@ -334,7 +347,7 @@ function codexGuest() {
     brains: async (named, remembered) => {
       const spaces = new Map();
       for (const name of names) {
-        const match = /^mcp__(.+)__(list_pages|get_page)$/.exec(name);
+        const match = /^(?:mcp|openclaw)__(.+)__(list_pages|get_page)$/.exec(name);
         if (match) {
           spaces.set(match[1], { ...spaces.get(match[1]), [match[2]]: mcp(name) });
         }
@@ -1237,7 +1250,9 @@ async function gbrainImport(params) {
       };
     }
     // Nothing saved yet means this is the run's first call, however the store says so.
-    const saved = (await load(STATE_KEY).catch(() => undefined)) ?? undefined;
+    const saved = await Promise.resolve()
+      .then(() => load(STATE_KEY))
+      .catch(() => undefined);
     const { result, state } = await run(params ?? {}, saved);
     if (state) {
       await store(STATE_KEY, state);

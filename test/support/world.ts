@@ -194,8 +194,7 @@ const isMcpResult = (value: unknown): value is { isError?: boolean; content: { t
 const projected = (result: unknown) => {
   if (!isMcpResult(result)) throw new Error("a brain answered without content");
   const joined = result.content.map((block) => block.text).join("\n");
-  if (result.isError) throw new Error(joined);
-  return joined;
+  return result.isError ? JSON.stringify({ error: "page_not_found", code: "page_not_found", message: joined }, null, 2) : joined;
 };
 
 /** A guest world around the program: fake brains, a fake Knowledge vault and a session store, as Code Mode or Codex's exec shows them. */
@@ -237,6 +236,7 @@ export function makeWorld(
         load: async (key: string) => saved.get(key),
       }
     : {};
+  const codexStore = sessionStore ? { ...store, load: (key: string) => saved.get(key) } : {};
   const codexTools: Record<string, (args: Json) => Promise<unknown>> = {
     openclaw__skills_read: async ({ name }) =>
       `Skill location: ${skillDir}/SKILL.md\nResolve relative resource paths from the directory containing this SKILL.md.\n\n---\nname: ${name}\n`,
@@ -250,9 +250,9 @@ export function makeWorld(
   }
   for (const brain of brains) {
     const space = brain.name.replaceAll("-", "_");
-    codexTools[`mcp__${space}__list_pages`] = async (args) =>
+    codexTools[`openclaw__${space}__list_pages`] = async (args) =>
       projected(await brain.handles.list_pages(args));
-    codexTools[`mcp__${space}__get_page`] = async (args) =>
+    codexTools[`openclaw__${space}__get_page`] = async (args) =>
       projected(await brain.handles.get_page(args));
   }
   const codexContext: Json = {
@@ -262,7 +262,7 @@ export function makeWorld(
     tools: codexTools,
     ALL_TOOLS: Object.keys(codexTools).map((name) => ({ name, description: "" })),
     text: () => undefined,
-    ...store,
+    ...codexStore,
   };
   const codeModeContext: Json = {
     TextEncoder,
