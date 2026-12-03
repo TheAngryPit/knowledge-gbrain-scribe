@@ -1,0 +1,326 @@
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { SCRIBE_LABEL, setupPrompt, type Setup } from "../src/prompts.js";
+import {
+  deriveState,
+  findBrains,
+  loadScribe,
+  runNow,
+  setPaused,
+  startScribe,
+  statusFromText,
+  turnOff,
+  type ScribeHost,
+  type ScribeJob,
+} from "../src/scribe.js";
+
+type Handler = (params: Record<string, unknown>) => any;
+
+function fakeHost(handlers: Record<string, Handler>, created: string | null = "agent:main:scribe") {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const creates: Record<string, unknown>[] = [];
+  const host: ScribeHost = {
+    request: async (method, params = {}) => {
+      calls.push({ method, params });
+      const handler = handlers[method];
+      if (!handler) throw new Error(`unexpected ${method}`);
+      return handler(params);
+    },
+    sessions: {
+      create: async (params) => {
+        creates.push(params);
+        return created;
+      },
+    },
+  };
+  return { host, calls, creates };
+}
+
+const mcpTool = (mcpServer: string, mcpToolName: string, source = "mcp") => ({ source, mcpServer, mcpToolName });
+const effective = (tools: ReturnType<typeof mcpTool>[], notices: { id: string }[] = []) => ({
+  groups: [{ tools }],
+  notices,
+});
+const brainTools = (server: string) => [mcpTool(server, "list_pages"), mcpTool(server, "get_page"), mcpTool(server, "search")];
+
+describe("findBrains", () => {
+  const session = { sessions: [{ key: "agent:main:latest" }] };
+
+  it("lists the servers that have both list_pages and get_page, sorted, and no other", async () => {
+    const { host, calls } = fakeHost({
+      "sessions.list": () => session,
+      "tools.effective": () =>
+        effective([
+          ...brainTools("gbrain-user"),
+          ...brainTools("gbrain-team"),
+          mcpTool("half", "list_pages"),
+          mcpTool("memory-only", "search"),
+          mcpTool("gbrain-fake", "list_pages", "builtin"),
+          mcpTool("gbrain-fake", "get_page", "builtin"),
+        ]),
+    });
+    expect(await findBrains(host, "main")).toEqual({ known: true, names: ["gbrain-team", "gbrain-user"] });
+    expect(calls).toEqual([
+      { method: "sessions.list", params: { agentId: "main", limit: 1 } },
+      { method: "tools.effective", params: { agentId: "main", sessionKey: "agent:main:latest" } },
+    ]);
+  });
+
+  it("is known and empty when the agent's tools hold no brain", async () => {
+    const { host } = fakeHost({
+      "sessions.list": () => session,
+      "tools.effective": () => effective([mcpTool("memory-only", "search")]),
+    });
+    expect(await findBrains(host, "main")).toEqual({ known: true, names: [] });
+  });
+
+  it("is unknown without a session, when the tools cannot be read, or while servers are not yet connected", async () => {
+    const none = fakeHost({ "sessions.list": () => ({ sessions: [] }) });
+    expect(await findBrains(none.host, "main")).toEqual({ known: false });
+    const broken = fakeHost({
+      "sessions.list": () => session,
+      "tools.effective": () => {
+        throw new Error("offline");
+      },
+    });
+    expect(await findBrains(broken.host, "main")).toEqual({ known: false });
+    const waiting = fakeHost({
+      "sessions.list": () => session,
+      "tools.effective": () => effective([], [{ id: "mcp-not-yet-connected" }]),
+    });
+    expect(await findBrains(waiting.host, "main")).toEqual({ known: false });
+  });
+});
+
+describe("statusFromText", () => {
+  it("reads the last status line, ignoring emphasis", () => {
+    expect(statusFromText("done.\n**Scribe status: on — 3 pages read**")).toEqual({
+      state: "on",
+      summary: "3 pages read",
+    });
+    expect(statusFromText("Scribe status: needs attention - no access")).toEqual({
+      state: "needs-attention",
+      summary: "no access",
+    });
+    expect(statusFromText("Scribe status: on — a\nScribe status: failed — b")).toEqual({
+      state: "failed",
+      summary: "b",
+    });
+    expect(statusFromText("no status here")).toBeUndefined();
+  });
+});
+
+const job = (state: ScribeJob["state"] = {}, extra: Partial<ScribeJob> = {}): ScribeJob => ({
+  id: "job-1",
+  enabled: true,
+  configRevision: "rev-9",
+  sessionTarget: "current",
+  sessionKey: "agent:main:scribe",
+  state,
+  ...extra,
+});
+const session = { key: "agent:main:scribe", displayName: SCRIBE_LABEL, status: "done" };
+
+describe("deriveState", () => {
+  it("is not started without a conversation, or when the setup was never sent", () => {
+    expect(deriveState({ setupSent: false })).toBe("not-started");
+    expect(deriveState({ session, setupSent: false })).toBe("not-started");
+  });
+
+  it("is starting while the setup turn runs, and failing once it ended without a status line", () => {
+    expect(deriveState({ session: { ...session, status: "running" }, setupSent: true })).toBe("starting");
+    for (const status of ["done", "failed", "interrupted", "killed", "timeout"]) {
+      expect(deriveState({ session: { ...session, status }, setupSent: true })).toBe("failing");
+    }
+  });
+
+  it("follows the automation: on, paused, failing", () => {
+    const on = { state: "on" as const, summary: "" };
+    expect(deriveState({ session, job: job(), status: on, setupSent: true })).toBe("on");
+    expect(deriveState({ session, job: job({}, { enabled: false }), status: on, setupSent: true })).toBe("paused");
+    expect(deriveState({ session, job: job({ consecutiveErrors: 1 }), status: on, setupSent: true })).toBe("failing");
+    expect(deriveState({ session, job: job({ lastRunStatus: "error" }), status: on, setupSent: true })).toBe("failing");
+    expect(deriveState({ session, job: job({ autoDisabled: { reason: "x" } }), status: on, setupSent: true })).toBe("failing");
+    expect(deriveState({ session, job: job(), status: { state: "failed", summary: "" }, setupSent: true })).toBe("failing");
+  });
+
+  it("finishes a one-time run as done, and a failed one as failing", () => {
+    expect(deriveState({ session, status: { state: "done", summary: "" }, setupSent: true })).toBe("done");
+    expect(deriveState({ session, status: { state: "failed", summary: "" }, setupSent: true })).toBe("failing");
+  });
+});
+
+describe("loadScribe", () => {
+  const user = (text: string) => ({ role: "user", content: text });
+  const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
+  const handlers = (rows: { sessions?: unknown[]; jobs?: unknown[]; messages?: unknown[] }) => ({
+    "cron.list": () => ({ jobs: rows.jobs ?? [] }),
+    "sessions.list": () => ({ sessions: rows.sessions ?? [] }),
+    "sessions.describe": () => ({ session }),
+    "chat.history": () => ({ messages: rows.messages ?? [] }),
+  });
+
+  it("is not started when the agent has no scribe conversation or automation", async () => {
+    const { host } = fakeHost(handlers({}));
+    expect(await loadScribe(host, "main")).toEqual({ state: "not-started" });
+  });
+
+  it("asks for the automations of its declaration key only and pairs them with their conversation", async () => {
+    const { host, calls } = fakeHost(
+      handlers({
+        jobs: [
+          { ...job(), declarationKey: "knowledge:scribe:gbrain" },
+          { ...job(), id: "other", declarationKey: "knowledge:scribe:slack" },
+        ],
+        messages: [user("setup"), assistant("Scribe status: on — scheduled")],
+      }),
+    );
+    const view = await loadScribe(host, "main");
+    expect(view.state).toBe("on");
+    expect(view.job?.id).toBe("job-1");
+    expect(view.status).toEqual({ state: "on", summary: "scheduled" });
+    expect(calls.find((call) => call.method === "cron.list")?.params).toMatchObject({
+      agentId: "main",
+      includeDisabled: true,
+      limit: 200,
+    });
+    expect(calls.find((call) => call.method === "sessions.describe")?.params).toEqual({ key: "agent:main:scribe" });
+  });
+
+  it("is failing, not starting, when the setup turn ended without a status line (openclaw/openclaw#208243)", async () => {
+    const { host } = fakeHost(
+      handlers({
+        sessions: [session],
+        messages: [user("setup"), assistant("I could not do that.")],
+      }),
+    );
+    expect(await loadScribe(host, "main")).toMatchObject({ state: "failing" });
+  });
+
+  it("is starting while its setup turn is still running, and ignores a status line older than the last message sent", async () => {
+    const running = { ...session, status: "running" };
+    const starting = fakeHost({
+      ...handlers({ sessions: [running], messages: [user("setup")] }),
+    });
+    expect(await loadScribe(starting.host, "main")).toMatchObject({ state: "starting" });
+    const older = fakeHost(
+      handlers({
+        sessions: [running],
+        messages: [user("first"), assistant("Scribe status: done — old"), user("again")],
+      }),
+    );
+    const view = await loadScribe(older.host, "main");
+    expect(view.state).toBe("starting");
+    expect(view.status).toBeUndefined();
+  });
+});
+
+describe("startScribe", () => {
+  const setup: Setup = { mode: "ongoing", since: "30d", timezone: "Europe/Lisbon" };
+
+  it("creates the dock conversation, then sends the setup prompt to it with a stable idempotency key", async () => {
+    const { host, calls, creates } = fakeHost({ "chat.send": () => ({ ok: true }) });
+    const key = await startScribe(host, "main", setup, undefined, "attempt-1");
+    expect(key).toBe("agent:main:scribe");
+    expect(creates).toEqual([{ agentId: "main", displayName: "Scribe · Learn from GBrain", surface: "plugin-dock" }]);
+    expect(calls).toEqual([
+      {
+        method: "chat.send",
+        params: {
+          sessionKey: "agent:main:scribe",
+          agentId: "main",
+          message: setupPrompt(setup),
+          idempotencyKey: "knowledge:scribe:gbrain:setup:agent:main:scribe:attempt-1",
+        },
+      },
+    ]);
+    expect(calls.map((call) => call.method)).not.toContain("cron.add");
+  });
+
+  it("reuses the conversation it already has, and restores an archived one first", async () => {
+    const reuse = fakeHost({ "chat.send": () => ({}) });
+    await startScribe(reuse.host, "main", setup, session, "2");
+    expect(reuse.creates).toEqual([]);
+    expect(reuse.calls.map((call) => call.method)).toEqual(["chat.send"]);
+
+    const restore = fakeHost({ "sessions.patch": () => ({}), "chat.send": () => ({}) });
+    await startScribe(restore.host, "main", setup, { ...session, archived: true, sessionId: "sid" }, "3");
+    expect(restore.calls[0]).toEqual({
+      method: "sessions.patch",
+      params: { key: "agent:main:scribe", agentId: "main", archived: false, expectedSessionId: "sid" },
+    });
+  });
+
+  it("fails when the conversation cannot be created, and sends nothing", async () => {
+    const { host, calls } = fakeHost({}, null);
+    await expect(startScribe(host, "main", setup, undefined, "1")).rejects.toThrow(/could not be created/);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("setupPrompt", () => {
+  const ongoing: Setup = { mode: "ongoing", since: "30d", timezone: "Europe/Lisbon" };
+
+  it("has the agent add one automation with the declaration key, session target current and idle pacing", () => {
+    const prompt = setupPrompt(ongoing);
+    expect(prompt).toContain("`knowledge:scribe:gbrain`");
+    expect(prompt).toContain("session target: `current`");
+    expect(prompt).toContain('pacing: `{"max":"1h"}`');
+    expect(prompt).toContain("cron `* * * * *`, time zone Europe/Lisbon");
+    expect(prompt).toContain("changed in the last 30 days");
+    expect(prompt).toContain("Scribe status: on");
+    const fenced = /```text\n([\s\S]*)\n```$/.exec(prompt)?.[1];
+    expect(fenced).toContain("Scheduled run of the Knowledge scribe");
+    expect(fenced).toContain("Scribe status: on");
+  });
+
+  it("names the brains only when some were left out", () => {
+    expect(setupPrompt(ongoing)).not.toContain("GBrain brains:");
+    expect(setupPrompt({ ...ongoing, brains: ["gbrain-team", "gbrain-user"] })).toContain(
+      "GBrain brains: gbrain-team and gbrain-user.",
+    );
+  });
+
+  it("runs once without scheduling anything", () => {
+    const prompt = setupPrompt({ mode: "once", since: "all", timezone: "Europe/Lisbon" });
+    expect(prompt).toContain("Runs once, now, in this turn. Nothing is scheduled.");
+    expect(prompt).toContain("Scribe status: done");
+    expect(prompt).not.toContain("automations tool");
+    expect(prompt).not.toContain("knowledge:scribe:gbrain");
+  });
+});
+
+describe("automation controls", () => {
+  it("pauses and resumes against the revision it read, and turns the automation off", async () => {
+    const { host, calls } = fakeHost({ "cron.update": () => ({}), "cron.remove": () => ({}) });
+    await setPaused(host, job(), true);
+    await setPaused(host, job(), false);
+    await turnOff(host, job());
+    expect(calls).toEqual([
+      { method: "cron.update", params: { id: "job-1", patch: { enabled: false }, expectedConfigRevision: "rev-9" } },
+      { method: "cron.update", params: { id: "job-1", patch: { enabled: true }, expectedConfigRevision: "rev-9" } },
+      { method: "cron.remove", params: { id: "job-1", expectedConfigRevision: "rev-9" } },
+    ]);
+  });
+
+  it("runs now only when the scheduler queued or ran it", async () => {
+    for (const answer of [{ enqueued: true }, { ran: true }, { ok: true, reason: "already-running" }]) {
+      const { host, calls } = fakeHost({ "cron.run": () => answer });
+      await runNow(host, job());
+      expect(calls).toEqual([{ method: "cron.run", params: { id: "job-1", mode: "force" } }]);
+    }
+    const stopped = fakeHost({ "cron.run": () => ({ ok: true, reason: "stopped" }) });
+    await expect(runNow(stopped.host, job())).rejects.toThrow("the scheduler is stopped");
+    const unknown = fakeHost({ "cron.run": () => ({ ok: true }) });
+    await expect(runNow(unknown.host, job())).rejects.toThrow("not accepted");
+  });
+});
+
+it("never adds the automation itself: the agent does, through its automations tool", () => {
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
+  for (const file of readdirSync(dir).filter((name) => name.endsWith(".ts"))) {
+    expect(readFileSync(path.join(dir, file), "utf8"), file).not.toContain("cron.add");
+  }
+});
