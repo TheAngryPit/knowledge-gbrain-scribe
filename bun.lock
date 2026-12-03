@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "openclaw-plugin-gbrain-scribe",
+      "name": "knowledge-gbrain-scribe",
       "devDependencies": {
         "@types/node": "26.1.0",
         "esbuild": "0.28.2",
