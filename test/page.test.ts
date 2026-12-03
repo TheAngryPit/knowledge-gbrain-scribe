@@ -238,6 +238,55 @@ describe("Learn from GBrain page: Start", () => {
   });
 });
 
+describe("Learn from GBrain page: brains", () => {
+  const bySession = (sessions: Record<string, unknown>) => ({
+    "tools.effective": (params: Record<string, unknown>) => sessions[String(params.sessionKey)] ?? { groups: [] },
+  });
+
+  it("finds the brain after a scheduled run, when the newest session is the run's own child session", async () => {
+    const page = await mount({
+      jobs: [],
+      extra: {
+        "sessions.list": () => ({ sessions: [{ key: "agent:main:cron:job-1:run:r1" }] }),
+        ...bySession({ "agent:main:main": { groups: [{ tools: brainTools }] } }),
+      },
+    });
+    expect(page.text()).toContain("brain-a");
+    expect(page.text()).not.toContain("Not connected yet");
+    expect(page.button("Start").disabled).toBe(false);
+  });
+
+  it("finds the brain in the scribe conversation when no other session holds it", async () => {
+    const page = await mount({
+      jobs: [liveJob],
+      extra: {
+        "sessions.list": () => ({ sessions: [{ key: "agent:main:cron:job-1:run:r1" }] }),
+        ...bySession({ [KEY]: { groups: [{ tools: brainTools }] } }),
+      },
+    });
+    expect(page.text()).toContain("brain-a");
+  });
+
+  it.each(["mcp-not-yet-connected", "mcp-not-yet-listed", "mcp-stale-catalog"])(
+    "says %s servers connect on the agent's next turn, and names them",
+    async (id) => {
+      const page = await mount({
+        jobs: [],
+        extra: {
+          "tools.effective": () => ({
+            groups: [],
+            notices: [{ id, severity: "info", message: "MCP servers are not connected.", servers: ["gbrain-pit", "gbrain-hive"] }],
+          }),
+        },
+      });
+      expect(page.text()).toContain("gbrain-hive and gbrain-pit connect on the agent's next turn");
+      expect(page.text()).toContain("next turn");
+      expect(page.text()).not.toContain("has not run with a GBrain server");
+      expect(page.button("Start").disabled).toBe(true);
+    },
+  );
+});
+
 describe("Learn from GBrain page: state", () => {
   it("shows Failing when the latest run of a current-target job reports a failed status", async () => {
     const page = await mount({
@@ -265,6 +314,50 @@ describe("Learn from GBrain page: state", () => {
       },
     });
     expect(page.badge()).toBe("Needs attention");
+  });
+
+  describe("the newest outcome wins", () => {
+    const boundJob = { ...liveJob, sessionTarget: `session:${KEY}` };
+    const oldReply = "Scribe status: failed — Automation creation was rejected.";
+    const newSummary = "Scribe status: failed — Importer failed twice because its session-store interface is incompatible.";
+    const run = { runAtMs: 3000, ts: 3500, runId: "r1", sessionKey: "agent:main:cron:r1", status: "ok", summary: newSummary };
+
+    it("shows a scheduled run's own status over an older chat reply, for a job bound to its conversation", async () => {
+      const page = await mount({
+        jobs: [boundJob],
+        messages: () => [
+          { ...user("setup"), timestamp: 1000 },
+          { ...assistant(oldReply), timestamp: 2000 },
+        ],
+        runs: [run],
+      });
+      expect(page.badge()).toBe("Failing");
+      expect(page.text()).toContain("Importer failed twice");
+      expect(page.text()).not.toContain("Automation creation was rejected");
+    });
+
+    it("shows a chat reply that is newer than the last run", async () => {
+      const page = await mount({
+        messages: () => [
+          { ...user("setup"), timestamp: 1000 },
+          { ...assistant("Scribe status: on — 3 pages read"), timestamp: 5000 },
+        ],
+        runs: [run],
+      });
+      expect(page.badge()).toBe("On");
+      expect(page.text()).toContain("3 pages read");
+    });
+
+    it("lets the run win when the chat messages carry no time, and shows it while paused", async () => {
+      const page = await mount({
+        jobs: [{ ...boundJob, enabled: false }],
+        messages: () => [user("setup"), assistant(oldReply)],
+        runs: [run],
+      });
+      expect(page.badge()).toBe("Paused");
+      expect(page.text()).toContain("Importer failed twice");
+      expect(page.text()).not.toContain("Automation creation was rejected");
+    });
   });
 
   it("leaves Run now, Turn off and Pause off for an operator without admin scope", async () => {

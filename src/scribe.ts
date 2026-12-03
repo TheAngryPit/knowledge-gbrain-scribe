@@ -61,7 +61,7 @@ export type ScribeView = {
   sent?: number;
 };
 
-export type Brains = { known: false } | { known: true; names: string[] };
+export type Brains = { known: false; pending?: string[] } | { known: true; names: string[] };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -100,34 +100,61 @@ function messageText(message: unknown): string {
   return "";
 }
 
-/** Servers whose tools include both `list_pages` and `get_page`, from the agent's latest session. */
-export async function findBrains(host: Gateway, agentId: string): Promise<Brains> {
-  const sessions = await host
-    .request<{ sessions?: { key?: unknown }[] }>("sessions.list", { agentId, limit: 1 })
+const PENDING_NOTICES = new Set(["mcp-not-yet-connected", "mcp-not-yet-listed", "mcp-stale-catalog"]);
+const BRAIN_SESSIONS = 4;
+
+type EffectiveTools = {
+  groups?: { tools?: { source?: string; mcpServer?: string; mcpToolName?: string }[] }[];
+  notices?: { id?: string; servers?: unknown }[];
+};
+
+/**
+ * Servers whose tools include both `list_pages` and `get_page`, merged over the sessions most likely to have
+ * connected them: the scribe conversation, the agent's main session, then its newest ones.
+ */
+export async function findBrains(host: Gateway, agentId: string, scribeKey?: string): Promise<Brains> {
+  const recent = await host
+    .request<{ sessions?: { key?: unknown }[] }>("sessions.list", { agentId, limit: 3 })
     .catch(() => undefined);
-  const sessionKey = sessions?.sessions?.[0]?.key;
-  if (typeof sessionKey !== "string") return { known: false };
-  const effective = await host
-    .request<{
-      groups?: { tools?: { source?: string; mcpServer?: string; mcpToolName?: string }[] }[];
-      notices?: { id?: string }[];
-    }>("tools.effective", { agentId, sessionKey })
-    .catch(() => undefined);
-  if (!effective) return { known: false };
+  const keys = [
+    ...new Set(
+      [scribeKey, `agent:${agentId}:main`, ...(recent?.sessions ?? []).map((row) => row.key)].filter(
+        (key): key is string => typeof key === "string",
+      ),
+    ),
+  ].slice(0, BRAIN_SESSIONS);
+  const reads = (
+    await Promise.all(
+      keys.map((sessionKey) =>
+        host.request<EffectiveTools>("tools.effective", { agentId, sessionKey }).catch(() => undefined),
+      ),
+    )
+  ).filter((read): read is EffectiveTools => read !== undefined);
+  if (!reads.length) return { known: false };
   const byServer = new Map<string, Set<string>>();
-  for (const tool of (effective.groups ?? []).flatMap((group) => group.tools ?? [])) {
-    if (tool.source === "mcp" && tool.mcpServer && tool.mcpToolName) {
-      byServer.set(tool.mcpServer, (byServer.get(tool.mcpServer) ?? new Set()).add(tool.mcpToolName));
+  const pending = new Set<string>();
+  let waiting = false;
+  for (const read of reads) {
+    for (const tool of (read.groups ?? []).flatMap((group) => group.tools ?? [])) {
+      if (tool.source === "mcp" && tool.mcpServer && tool.mcpToolName) {
+        byServer.set(tool.mcpServer, (byServer.get(tool.mcpServer) ?? new Set()).add(tool.mcpToolName));
+      }
+    }
+    for (const notice of read.notices ?? []) {
+      if (notice.id && PENDING_NOTICES.has(notice.id)) {
+        waiting = true;
+        if (Array.isArray(notice.servers)) {
+          for (const server of notice.servers) if (typeof server === "string") pending.add(server);
+        }
+      }
     }
   }
   const names = [...byServer]
     .filter(([, tools]) => GBRAIN_TOOLS.every((tool) => tools.has(tool)))
     .map(([server]) => server)
     .toSorted();
-  // External constraint: a session lists a server's tools only after a run connected it.
-  if (!names.length && effective.notices?.some((notice) => notice.id === "mcp-not-yet-connected")) {
-    return { known: false };
-  }
+  // External constraint: MCP servers connect on an agent's first use, so a session lists their tools only after a run.
+  if (!names.length && waiting) return { known: false, pending: [...pending].toSorted() };
   return { known: true, names };
 }
 
@@ -218,14 +245,14 @@ function lastStatus(messages: unknown[], after: number) {
     const message = messages[i];
     if (isRecord(message) && message.role === "assistant") {
       const status = statusFromText(messageText(message));
-      if (status) return status;
+      if (status) return { status, at: messageTime(message) };
     }
   }
   return undefined;
 }
 
 async function latestRunResult(host: Gateway, job: ScribeJob, conversationKey: string, agentId: string) {
-  if (job.sessionTarget !== SESSION_TARGET || !job.state.lastRunAtMs) return undefined;
+  if (!job.state.lastRunAtMs) return undefined;
   const runs = await host
     .request<{ entries?: unknown[] }>("cron.runs", {
       agentId,
@@ -237,16 +264,16 @@ async function latestRunResult(host: Gateway, job: ScribeJob, conversationKey: s
     })
     .catch(() => undefined);
   const run = runs?.entries?.[0];
-  if (!isRecord(run) || typeof run.runId !== "string" || typeof run.sessionKey !== "string") return undefined;
-  if (run.sessionKey === conversationKey) return undefined;
+  if (!isRecord(run)) return undefined;
   const at = typeof run.runAtMs === "number" ? run.runAtMs : typeof run.ts === "number" ? run.ts : 0;
   const summarized = typeof run.summary === "string" ? statusFromText(run.summary) : undefined;
   if (summarized) return { status: summarized, at };
+  if (typeof run.runId !== "string" || run.sessionKey === conversationKey) return undefined;
   const history = await host
     .request<{ messages?: unknown[] }>("cron.history", { id: job.id, runId: run.runId, limit: 20 })
     .catch(() => undefined);
-  const status = lastStatus(history?.messages ?? [], -1);
-  return status && { status, at };
+  const found = lastStatus(history?.messages ?? [], -1);
+  return found && { status: found.status, at };
 }
 
 export async function loadScribe(host: Gateway, agentId: string): Promise<ScribeView> {
@@ -260,10 +287,11 @@ export async function loadScribe(host: Gateway, agentId: string): Promise<Scribe
     : undefined;
   const messages = history?.messages ?? [];
   const sentIndex = messages.findLastIndex(isUser);
-  let status = lastStatus(messages, sentIndex);
+  const chat = lastStatus(messages, sentIndex);
+  let status = chat?.status;
   const run = job && session ? await latestRunResult(host, job, session.key, agentId) : undefined;
-  const sentAt = messageTime(messages[sentIndex]);
-  if (run && (sentAt === undefined || run.at > sentAt)) status = run.status;
+  const chatTimes = [chat?.at, messageTime(messages[sentIndex])].filter((at) => at !== undefined);
+  if (run && (!chatTimes.length || run.at > Math.max(...chatTimes))) status = run.status;
   const view: ScribeView = {
     state: deriveState({ session, job, status, setupSent: sentIndex >= 0 }),
   };

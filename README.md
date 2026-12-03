@@ -50,7 +50,8 @@ Installing is a separate step and is not part of this repo's checks: `openclaw p
 
 ## Limits
 
-- Results of `current`-target runs live in child sessions. The page reads the latest run's `Scribe status:` line (its summary, else its transcript through `cron.history`), the conversation's own last status line and the job's scheduler state.
+- Results of `current`-target runs live in child sessions. The page reads the latest run's `Scribe status:` line (its summary, else its transcript through `cron.history`), the conversation's own last status line and the job's scheduler state. The newer of the run and the chat reply wins; a run beats chat messages without a time.
+- A brain is found in the scribe conversation, the agent's main session or one of its two newest sessions. Servers that have not connected yet (OpenClaw connects them on the agent's next turn) show as pending, not missing.
 - `activation.onStartup` is written by `openclaw plugins build` (true for the tool-plugin entry); setting it false by hand makes the generated-metadata check fail.
 - The packed package ships `src/` because `plugins validate` resolves `openclaw.controlUi` to its source file.
 - Right after Start the page shows Starting until the automation has run, or, for Learn once, until the conversation holds the sent turn and its status line.

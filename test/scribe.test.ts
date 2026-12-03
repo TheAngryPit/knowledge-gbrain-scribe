@@ -62,11 +62,45 @@ describe("findBrains", () => {
         ]),
     });
     expect(await findBrains(host, "main")).toEqual({ known: true, names: ["gbrain-team", "gbrain-user"] });
-    expect(calls).toEqual([
-      { method: "sessions.list", params: { agentId: "main", limit: 1 } },
-      { method: "tools.effective", params: { agentId: "main", sessionKey: "agent:main:latest" } },
-    ]);
+    expect(calls.map((call) => call.method)).toEqual(["sessions.list", "tools.effective", "tools.effective"]);
   });
+
+  it("reads the scribe conversation, the main session and a few recent ones, once each, and merges their servers", async () => {
+    const byKey: Record<string, ReturnType<typeof effective>> = {
+      "agent:main:scribe": effective([mcpTool("brain-a", "list_pages")]),
+      "agent:main:main": effective([mcpTool("brain-a", "get_page"), mcpTool("brain-b", "list_pages")]),
+      "agent:main:r3": effective([mcpTool("brain-b", "get_page")]),
+    };
+    const { host, calls } = fakeHost({
+      "sessions.list": () => ({
+        sessions: [{ key: "agent:main:r1" }, { key: "agent:main:main" }, { key: "agent:main:r2" }, { key: "agent:main:r3" }],
+      }),
+      "tools.effective": (params) => byKey[String(params.sessionKey)] ?? effective([]),
+    });
+    expect(await findBrains(host, "main", "agent:main:scribe")).toEqual({ known: true, names: ["brain-a"] });
+    const keys = calls.filter((call) => call.method === "tools.effective").map((call) => call.params.sessionKey);
+    expect(keys).toEqual(["agent:main:scribe", "agent:main:main", "agent:main:r1", "agent:main:r2"]);
+  });
+
+  it("finds the brain when the newest session is a scheduled run's child that holds no MCP tools", async () => {
+    const { host } = fakeHost({
+      "sessions.list": () => ({ sessions: [{ key: "agent:main:cron:j:run:r" }] }),
+      "tools.effective": (params) =>
+        params.sessionKey === "agent:main:main" ? effective(brainTools("brain-a")) : effective([]),
+    });
+    expect(await findBrains(host, "main")).toEqual({ known: true, names: ["brain-a"] });
+  });
+
+  it.each(["mcp-not-yet-connected", "mcp-not-yet-listed", "mcp-stale-catalog"])(
+    "reports %s servers as pending, not missing",
+    async (id) => {
+      const { host } = fakeHost({
+        "sessions.list": () => session,
+        "tools.effective": () => ({ groups: [], notices: [{ id, servers: ["gbrain-pit"] }] }),
+      });
+      expect(await findBrains(host, "main")).toEqual({ known: false, pending: ["gbrain-pit"] });
+    },
+  );
 
   it("is known and empty when the agent's tools hold no brain", async () => {
     const { host } = fakeHost({
@@ -90,7 +124,7 @@ describe("findBrains", () => {
       "sessions.list": () => session,
       "tools.effective": () => effective([], [{ id: "mcp-not-yet-connected" }]),
     });
-    expect(await findBrains(waiting.host, "main")).toEqual({ known: false });
+    expect(await findBrains(waiting.host, "main")).toEqual({ known: false, pending: [] });
   });
 });
 

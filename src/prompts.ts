@@ -42,7 +42,7 @@ const numbered = (steps: string[]) =>
   steps.map((step, i) => `${i + 1}. ${step.replaceAll("\n", "\n   ")}`);
 const endStep = (state: "on" | "done", what: string) =>
   `End your reply with one line: \`Scribe status: ${state} — <${what}>\`.`;
-const listWords = (items: readonly string[]) =>
+export const listWords = (items: readonly string[]) =>
   items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "none");
 
 function settings(setup: Setup) {

@@ -1,5 +1,5 @@
 import { defineControlUiPlugin } from "openclaw/plugin-sdk/control-ui";
-import { SCRIBE_TITLE, SINCE_WORDS, type Mode, type Since } from "./prompts.js";
+import { SCRIBE_TITLE, SINCE_WORDS, listWords, type Mode, type Since } from "./prompts.js";
 import {
   findBrains,
   findKnowledge,
@@ -89,10 +89,11 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
     const id = ++loadId;
     if (!agentId) return render();
     try {
-      const [nextBrains, nextView, nextKnowledge] = await Promise.all([
-        findBrains(host, agentId),
-        loadScribe(host, agentId),
-        findKnowledge(host),
+      const knowing = findKnowledge(host);
+      const nextView = await loadScribe(host, agentId);
+      const [nextBrains, nextKnowledge] = await Promise.all([
+        findBrains(host, agentId, nextView.session?.key),
+        knowing,
       ]);
       if (id !== loadId || signal.aborted) return;
       brains = nextBrains;
@@ -169,11 +170,14 @@ export function mountPage(container: HTMLElement, host: PageHost, signal: AbortS
   function brainSection() {
     const box = el("div", { className: "gbrain-brains" }, el("h2", {}, "GBrain brains"));
     if (!brains.known) {
+      const waiting = brains.pending;
       box.append(
         el(
           "p",
           {},
-          "Not connected yet: this agent has not run with a GBrain server. Connect one, send the agent a message, then reload.",
+          waiting
+            ? `Not connected yet: ${waiting.length ? listWords(waiting) : "the agent's MCP servers"} connect${waiting.length === 1 ? "s" : ""} on the agent's next turn. Send the agent a message, then reload.`
+            : "Not connected yet: this agent has not run with a GBrain server. Connect one, send the agent a message, then reload.",
         ),
       );
       return box;
