@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "knowledge-gbrain-scribe",
+      "name": "@theangrypit/knowledge-gbrain-scribe",
       "devDependencies": {
         "@types/node": "26.1.0",
         "esbuild": "0.28.2",
