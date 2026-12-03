@@ -256,7 +256,6 @@ export function makeWorld(
       projected(await brain.handles.get_page(args));
   }
   const codexContext: Json = {
-    TextEncoder,
     Date,
     Math,
     tools: codexTools,

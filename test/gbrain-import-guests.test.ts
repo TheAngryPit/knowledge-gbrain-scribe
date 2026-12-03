@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   fakeBrain,
@@ -103,5 +104,11 @@ describe("gbrain-import.js in each guest", () => {
       { name: "gbrain-team", state: "read" },
       { name: "nobrain", state: "skipped", why: "not connected, or it does not list list_pages and get_page" },
     ]);
+  });
+  it("hashes text as UTF-8 in Codex's exec, which has no TextEncoder", async () => {
+    const codex = await makeWorld("codex", []);
+    for (const text of ["", "plain", "é ü ß", "日本語", "emoji 🚀", "lone \ud800 surrogate"]) {
+      expect(codex.sha256(text)).toBe(createHash("sha256").update(text).digest("hex"));
+    }
   });
 });
