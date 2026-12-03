@@ -1,5 +1,8 @@
 # Learn from GBrain 🧠 — your agent reads your brain so you don't repeat yourself
 
+[![version](https://img.shields.io/github/package-json/v/TheAngryPit/knowledge-gbrain-scribe?style=flat-square)](https://github.com/TheAngryPit/knowledge-gbrain-scribe/blob/main/package.json)
+[![license](https://img.shields.io/github/license/TheAngryPit/knowledge-gbrain-scribe?style=flat-square)](LICENSE)
+
 An OpenClaw plugin that teaches an agent's Knowledge from the pages of its GBrain brains, once or as they change. For people who keep their notes in [GBrain](https://github.com/garrytan/gbrain) and want their OpenClaw agent to know what those notes say.
 
 | | |
